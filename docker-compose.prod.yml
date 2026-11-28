@@ -1,0 +1,90 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sonoran_hub}
+      POSTGRES_USER: ${POSTGRES_USER:-sonoran_hub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+    mem_limit: 512m
+    cpus: 1.0
+    volumes:
+      - sonoran_hub_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-sonoran_hub} -d ${POSTGRES_DB:-sonoran_hub}']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sonoran_hub_net
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ['node', 'scripts/migrate-db.mjs']
+    restart: 'no'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-sonoran_hub}:${POSTGRES_PASSWORD:?required}@postgres:5432/${POSTGRES_DB:-sonoran_hub}}
+    networks:
+      - sonoran_hub_net
+
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${HUB_PORT:-3080}:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-sonoran_hub}:${POSTGRES_PASSWORD:?required}@postgres:5432/${POSTGRES_DB:-sonoran_hub}}
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      WEB_DIST_DIR: /app/apps/web/dist
+      SONORAN_COOKIE_SECURE: 'true'
+      SONORAN_OWNER_USERNAME: ${SONORAN_OWNER_USERNAME:-}
+      SONORAN_OWNER_PASSWORD_HASH: ${SONORAN_OWNER_PASSWORD_HASH:-}
+      SONORAN_AGENT_TOKEN: ${SONORAN_AGENT_TOKEN:-}
+      WEB_ORIGIN: ${WEB_ORIGIN:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_INSTALLATION_ID: ${GITHUB_INSTALLATION_ID:-}
+      GITHUB_PRIVATE_KEY: ${GITHUB_PRIVATE_KEY:-}
+      GITHUB_REFRESH_INTERVAL_MS: ${GITHUB_REFRESH_INTERVAL_MS:-60000}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_WEBHOOK_DELIVERY_RETENTION_HOURS: ${GITHUB_WEBHOOK_DELIVERY_RETENTION_HOURS:-168}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MANAGEMENT_KEY: ${OPENROUTER_MANAGEMENT_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LINEAR_API_KEY: ${LINEAR_API_KEY:-}
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - sonoran_hub_net
+
+volumes:
+  sonoran_hub_pgdata:
+
+networks:
+  sonoran_hub_net:
