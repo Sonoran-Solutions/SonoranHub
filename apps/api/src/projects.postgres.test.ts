@@ -6,28 +6,32 @@ import { PostgresProjectStore } from './projectStore.js';
 const { Pool } = pg;
 const hasDatabase = Boolean(process.env.DATABASE_URL?.trim());
 const pool = hasDatabase ? new Pool({ connectionString: process.env.DATABASE_URL }) : undefined;
+const projectIds = ['pg-project-store-hub', 'pg-project-store-dualdex'];
+
+async function clearFixtures(): Promise<void> {
+  await pool?.query('DELETE FROM projects WHERE id = ANY($1::text[])', [projectIds]);
+  await pool?.query('DELETE FROM project_seed_exclusions WHERE id = ANY($1::text[])', [projectIds]);
+}
 
 describe.skipIf(!hasDatabase)('PostgresProjectStore', () => {
   let store: PostgresProjectStore;
 
   beforeAll(async () => {
-    await pool?.query(
-      'TRUNCATE TABLE project_github_snapshots, project_repositories, projects CASCADE',
-    );
+    await clearFixtures();
     store = new PostgresProjectStore(pool!);
   });
 
-  it('reconciles, reads, and updates project records', async () => {
+  it('seeds projects once and preserves edited and omitted records', async () => {
     const configured = [
       {
-        id: 'sonoran-hub',
+        id: 'pg-project-store-hub',
         name: 'Sonoran Hub',
         description: 'Control plane',
         attentionLabels: ['bug', 'priority'],
         repositories: [{ owner: 'Sonoran-Solutions', name: 'SonoranHub', primary: true }],
       },
       {
-        id: 'dualdex',
+        id: 'pg-project-store-dualdex',
         name: 'Dualdex',
         description: 'Multi-model explorer',
         attentionLabels: ['investigation'],
@@ -35,35 +39,45 @@ describe.skipIf(!hasDatabase)('PostgresProjectStore', () => {
       },
     ];
 
-    await store.reconcileProjects(configured);
+    await store.seedProjectsIfMissing(configured);
 
-    const list = await store.listProjects();
-    expect(list).toHaveLength(2);
-    expect(list.map((p) => p.id)).toEqual(['dualdex', 'sonoran-hub']);
+    const list = (await store.listProjects()).filter((project) => projectIds.includes(project.id));
+    expect(list.map((p) => p.id)).toEqual(['pg-project-store-dualdex', 'pg-project-store-hub']);
 
-    const hub = await store.getProject('sonoran-hub');
+    const hub = await store.getProject('pg-project-store-hub');
     expect(hub).not.toBeNull();
     expect(hub!.name).toBe('Sonoran Hub');
     expect(hub!.repositories).toHaveLength(1);
     expect(hub!.repositories[0]!.owner).toBe('Sonoran-Solutions');
 
-    // Reconcile removing dualdex: dualdex should be marked configured = false
-    await store.reconcileProjects([configured[0]!]);
-
-    const activeList = await store.listProjects({ configuredOnly: true });
-    expect(activeList).toHaveLength(1);
-    expect(activeList[0]!.id).toBe('sonoran-hub');
-
-    const fullList = await store.listProjects({ configuredOnly: false });
-    expect(fullList).toHaveLength(2);
-    const dualdex = fullList.find((p) => p.id === 'dualdex');
-    expect(dualdex?.configured).toBe(false);
+    expect(hub?.keyPrefix).toBe('PPSH');
+    await store.updateProject('pg-project-store-dualdex', {
+      name: 'Edited',
+      status: 'idea',
+      repositories: [],
+    });
+    await store.seedProjectsIfMissing([configured[0]!]);
+    await store.seedProjectsIfMissing(configured);
+    expect(await store.getProject('pg-project-store-dualdex')).toMatchObject({
+      name: 'Edited',
+      status: 'idea',
+      configured: true,
+      repositories: [],
+    });
   });
 
   it('persists and retrieves normalized GitHub snapshots', async () => {
+    await store.seedProjectsIfMissing([
+      {
+        id: 'pg-project-store-hub',
+        name: 'Sonoran Hub',
+        attentionLabels: [],
+        repositories: [{ owner: 'Sonoran-Solutions', name: 'SonoranHub', primary: true }],
+      },
+    ]);
     const snapshot = {
       id: '11111111-2222-3333-4444-555555555555',
-      projectId: 'sonoran-hub',
+      projectId: 'pg-project-store-hub',
       collectedAt: new Date().toISOString(),
       freshness: 'fresh' as const,
       data: {
@@ -108,7 +122,7 @@ describe.skipIf(!hasDatabase)('PostgresProjectStore', () => {
     };
 
     await store.saveGitHubSnapshot(snapshot);
-    const loaded = await store.getLatestGitHubSnapshot('sonoran-hub');
+    const loaded = await store.getLatestGitHubSnapshot('pg-project-store-hub');
     expect(loaded).not.toBeNull();
     expect(loaded!.id).toBe(snapshot.id);
     expect(loaded!.freshness).toBe('fresh');
@@ -116,6 +130,7 @@ describe.skipIf(!hasDatabase)('PostgresProjectStore', () => {
   });
 
   afterAll(async () => {
+    await clearFixtures();
     await pool?.end();
   });
 });

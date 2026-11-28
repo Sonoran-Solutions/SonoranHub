@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  createProjectInputSchema,
   projectAttentionSummarySchema,
+  projectKeyPrefixSchema,
+  projectSummarySchema,
+  updateProjectInputSchema,
   projectConfigSchema,
   projectIdSchema,
   projectRepositorySummarySchema,
@@ -53,6 +57,67 @@ describe('Project Contracts', () => {
       ],
     };
     expect(projectConfigSchema.safeParse(multiplePrimary).success).toBe(false);
+  });
+
+  it('allows repo-less ideas and validates metadata and repository replacements', () => {
+    const input = {
+      id: 'new-idea',
+      name: 'An idea',
+      status: 'idea',
+      keyPrefix: 'NI',
+      sortOrder: 5,
+    };
+    expect(
+      projectConfigSchema.safeParse({ id: 'new-idea', name: 'An idea', repositories: [] }).success,
+    ).toBe(true);
+    expect(createProjectInputSchema.parse(input)).toEqual({
+      ...input,
+      repositories: [],
+      attentionLabels: [],
+    });
+    expect(updateProjectInputSchema.parse({ repositories: [], keyPrefix: null })).toEqual({
+      repositories: [],
+      keyPrefix: null,
+    });
+    const repo = { owner: 'Sonoran-Solutions', name: 'One' };
+    expect(updateProjectInputSchema.safeParse({ repositories: [repo] }).success).toBe(false);
+    expect(
+      updateProjectInputSchema.safeParse({
+        repositories: Array.from({ length: 11 }, (_, index) => ({
+          ...repo,
+          name: `repo-${index}`,
+          primary: index === 0,
+        })),
+      }).success,
+    ).toBe(false);
+    expect(projectKeyPrefixSchema.safeParse('P2').success).toBe(true);
+    for (const prefix of ['A', '9A', 'aB', 'A B', 'ABCDEFGHIJK']) {
+      expect(projectKeyPrefixSchema.safeParse(prefix).success).toBe(false);
+    }
+
+    const summary = projectSummarySchema.parse({
+      ...input,
+      configured: true,
+      repositories: [],
+      primaryRepository: null,
+      attention: { failingCi: null, openPullRequests: null, attentionIssues: null },
+      freshness: 'unavailable',
+      externalSource: 'linear',
+      externalId: 'idea-1',
+      externalUrl: 'https://linear.app/example/project/idea',
+      createdAt: '2026-11-28T10:00:00Z',
+      updatedAt: '2026-11-28T10:00:00Z',
+    });
+    expect(summary).toMatchObject(input);
+    expect(summary.ticketCounts).toEqual({
+      total: 0,
+      backlog: 0,
+      ready: 0,
+      inProgress: 0,
+      review: 0,
+      done: 0,
+      blocked: 0,
+    });
   });
 
   it('rejects duplicate repositories within a project (case-insensitive)', () => {
