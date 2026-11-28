@@ -3,18 +3,28 @@ import type { Pool } from 'pg';
 
 import type { AppConfig, StructuredLogger } from '@sonoran-hub/config';
 import { createStructuredLogger } from '@sonoran-hub/config';
-import type {
-  CiState,
-  GitHubFreshness,
-  GitHubSourceHealth,
-  ProjectAttentionSummary,
-  ProjectDetail,
-  ProjectDetailResponse,
-  ProjectRepositorySummary,
-  ProjectsConfigFile,
-  ProjectsResponse,
-  ProjectSummary,
+import {
+  createProjectInputSchema,
+  projectDetailResponseSchema,
+  projectIdSchema,
+  projectsQuerySchema,
+  projectsResponseSchema,
+  projectTicketCountsSchema,
+  updateProjectInputSchema,
+  type CreateProjectInput,
+  type GitHubFreshness,
+  type GitHubSourceHealth,
+  type ProjectAttentionSummary,
+  type ProjectDetail,
+  type ProjectDetailResponse,
+  type ProjectRepositorySummary,
+  type ProjectsConfigFile,
+  type ProjectsResponse,
+  type ProjectSummary,
+  type ProjectTicketCounts,
+  type UpdateProjectInput,
 } from '@sonoran-hub/contracts';
+import type { FastifyInstance } from 'fastify';
 import {
   GitHubAdapter,
   GitHubAppProjectSource,
@@ -32,17 +42,22 @@ import {
   type ProjectStore,
 } from './projectStore.js';
 
+import { parseRequest, ResourceError } from './resourceErrors.js';
+import type { TicketStore } from './ticketStore.js';
+
 export const DEFAULT_GITHUB_REFRESH_INTERVAL_MS = 60_000;
 
 export interface ProjectServiceOptions {
   readonly store: ProjectStore;
   readonly adapter: GitHubAdapter;
   readonly projectConfig: ProjectsConfigFile;
+  readonly ticketStore?: TicketStore;
   readonly refreshIntervalMs?: number;
   readonly logger?: StructuredLogger;
 }
 
 export class ProjectService {
+  readonly ticketStore?: TicketStore;
   private readonly store: ProjectStore;
   private readonly adapter: GitHubAdapter;
   private readonly projectConfig: ProjectsConfigFile;
@@ -57,6 +72,9 @@ export class ProjectService {
 
   constructor(options: ProjectServiceOptions) {
     this.store = options.store;
+    this.ticketStore =
+      options.ticketStore ??
+      (options.store instanceof InMemoryProjectStore ? options.store.ticketStore : undefined);
     this.adapter = options.adapter;
     this.projectConfig = options.projectConfig;
     this.refreshIntervalMs = options.refreshIntervalMs ?? DEFAULT_GITHUB_REFRESH_INTERVAL_MS;
@@ -83,18 +101,25 @@ export class ProjectService {
   }
 
   private computeAttention(
-    normalizedRepositories: readonly NormalizedRepositoryResult[],
+    normalizedRepositories: readonly Pick<
+      NormalizedRepositoryResult,
+      'ciState' | 'openPrCount' | 'attentionIssueCount' | 'attentionIssueHasMore'
+    >[],
   ): ProjectAttentionSummary {
     const hasKnownCi = normalizedRepositories.some((r) => r.ciState !== 'unknown');
     const failingCiCount = normalizedRepositories.filter((r) => r.ciState === 'failure').length;
     const failingCi = failingCiCount > 0 ? failingCiCount : hasKnownCi ? 0 : null;
 
-    const hasUnknownPr = normalizedRepositories.some((r) => r.openPrCount === null);
+    const hasUnknownPr =
+      normalizedRepositories.length === 0 ||
+      normalizedRepositories.some((r) => r.openPrCount === null);
     const openPullRequests = hasUnknownPr
       ? null
       : normalizedRepositories.reduce((sum, r) => sum + (r.openPrCount ?? 0), 0);
 
-    const hasUnknownIssues = normalizedRepositories.some((r) => r.attentionIssueCount === null);
+    const hasUnknownIssues =
+      normalizedRepositories.length === 0 ||
+      normalizedRepositories.some((r) => r.attentionIssueCount === null);
     const attentionIssues = hasUnknownIssues
       ? null
       : normalizedRepositories.reduce((sum, r) => sum + (r.attentionIssueCount ?? 0), 0);
@@ -110,8 +135,9 @@ export class ProjectService {
   }
 
   private computeFreshness(
-    normalizedRepositories: readonly NormalizedRepositoryResult[],
+    normalizedRepositories: readonly { freshness: GitHubFreshness }[],
   ): GitHubFreshness {
+    if (normalizedRepositories.length === 0) return 'unavailable';
     if (normalizedRepositories.some((r) => r.freshness === 'unavailable')) {
       return normalizedRepositories.every((r) => r.freshness === 'unavailable')
         ? 'unavailable'
@@ -141,14 +167,10 @@ export class ProjectService {
       },
     });
 
-    // 1. Reconcile configured projects into store
-    await this.store.reconcileProjects(this.projectConfig.projects);
+    await this.store.seedProjectsIfMissing(this.projectConfig.projects);
 
-    // 2. Initial probe & refresh
-    await this.adapter.probe();
     await this.refresh();
 
-    // 3. Start background refresh schedule
     if (!this.stopped && this.refreshIntervalMs > 0) {
       this.refreshTimer = setInterval(() => {
         void this.refresh();
@@ -191,10 +213,18 @@ export class ProjectService {
 
         // Webhook invalidation signal arrived but cannot be reconciled due to rate limit:
         // Mark affected repository stale while preserving all existing normalized values.
-        for (const project of matchingProjects) {
+        for (const { id } of matchingProjects) {
           if (this.stopped) break;
 
-          await this.withProjectLock(project.id, async () => {
+          await this.withProjectLock(id, async () => {
+            const project = await this.store.getProject(id);
+            if (
+              !project?.configured ||
+              !project.repositories.some(
+                (repo) => `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}` === targetKey,
+              )
+            )
+              return;
             const previousSnapshot = await this.store.getLatestGitHubSnapshot(project.id);
             if (!previousSnapshot) {
               return;
@@ -242,10 +272,16 @@ export class ProjectService {
     // Cache collection promise across projects with the same attention labels to avoid duplicate GitHub API calls
     const collectionCache = new Map<string, Promise<NormalizedRepositoryResult>>();
 
-    for (const project of matchingProjects) {
+    for (const { id } of matchingProjects) {
       if (this.stopped) break;
 
-      await this.withProjectLock(project.id, async () => {
+      await this.withProjectLock(id, async () => {
+        const project = await this.store.getProject(id);
+        const targetRepoConfig = project?.repositories.find(
+          (r) => `${r.owner.toLowerCase()}/${r.name.toLowerCase()}` === targetKey,
+        );
+        if (!project?.configured || !targetRepoConfig) return;
+
         const previousSnapshot = await this.store.getLatestGitHubSnapshot(project.id);
         const previousRepoMap = new Map<string, NormalizedRepositoryResult>();
         if (previousSnapshot) {
@@ -253,10 +289,6 @@ export class ProjectService {
             previousRepoMap.set(`${r.owner.toLowerCase()}/${r.name.toLowerCase()}`, r);
           }
         }
-
-        const targetRepoConfig = project.repositories.find(
-          (r) => `${r.owner.toLowerCase()}/${r.name.toLowerCase()}` === targetKey,
-        )!;
 
         const labelsKey = [...project.attentionLabels].sort().join(',');
         let collectionPromise = collectionCache.get(labelsKey);
@@ -375,6 +407,11 @@ export class ProjectService {
         return;
       }
 
+      const projects = (await this.store.listProjects()).filter(
+        (project) => project.repositories.length > 0,
+      );
+      if (projects.length === 0) return;
+
       // Check if rate limited
       const rateLimit = await this.adapter.getRateLimit();
       if (rateLimit && rateLimit.remaining === 0) {
@@ -387,12 +424,12 @@ export class ProjectService {
         }
       }
 
-      const projects = await this.store.listProjects({ configuredOnly: true });
-
-      for (const project of projects) {
+      for (const { id } of projects) {
         if (this.stopped) break;
 
-        await this.withProjectLock(project.id, async () => {
+        await this.withProjectLock(id, async () => {
+          const project = await this.store.getProject(id);
+          if (!project?.configured || project.repositories.length === 0) return;
           const previousSnapshot = await this.store.getLatestGitHubSnapshot(project.id);
           const previousRepoMap = new Map<string, NormalizedRepositoryResult>();
           if (previousSnapshot) {
@@ -479,16 +516,19 @@ export class ProjectService {
     }
   }
 
-  async list(): Promise<ProjectsResponse> {
-    const projects = await this.store.listProjects({ configuredOnly: true });
+  async list(includeArchived = false, ticketStore = this.ticketStore): Promise<ProjectsResponse> {
+    const projects = (await this.store.listProjects({ configuredOnly: false })).filter(
+      (project) => includeArchived || project.status !== 'archived',
+    );
     const sourceHealth = this.adapter.getHealth();
+    const counts = await ticketStore?.getProjectTicketCounts(projects.map((project) => project.id));
 
-    const summaries: ProjectSummary[] = [];
-
-    for (const project of projects) {
-      const snapshot = await this.store.getLatestGitHubSnapshot(project.id);
-      summaries.push(this.buildProjectSummary(project, snapshot, sourceHealth));
-    }
+    const summaries = await Promise.all(
+      projects.map(async (project) => {
+        const snapshot = await this.getProjectSnapshot(project);
+        return this.buildProjectSummary(project, snapshot, sourceHealth, counts?.get(project.id));
+      }),
+    );
 
     return {
       projects: summaries,
@@ -497,18 +537,61 @@ export class ProjectService {
     };
   }
 
-  async get(projectId: string): Promise<ProjectDetailResponse | null> {
+  async get(
+    projectId: string,
+    ticketStore = this.ticketStore,
+  ): Promise<ProjectDetailResponse | null> {
     const project = await this.store.getProject(projectId);
-    if (!project) {
-      return null;
-    }
+    return project ? this.buildProjectDetail(project, ticketStore) : null;
+  }
 
+  async createProject(
+    input: CreateProjectInput,
+    ticketStore = this.ticketStore,
+  ): Promise<ProjectDetailResponse> {
+    const project = await this.store.createProject(input);
+    return this.buildProjectDetail(project, ticketStore);
+  }
+
+  async updateProject(
+    projectId: string,
+    input: UpdateProjectInput,
+    ticketStore = this.ticketStore,
+  ): Promise<ProjectDetailResponse | null> {
+    const project = await this.store.updateProject(projectId, input);
+    return project ? this.buildProjectDetail(project, ticketStore) : null;
+  }
+
+  async deleteProject(projectId: string): Promise<boolean> {
+    return this.store.deleteProject(projectId);
+  }
+
+  private async getProjectSnapshot(
+    project: PersistedProject,
+  ): Promise<PersistedGitHubSnapshot | null> {
+    return project.repositories.length > 0 ? this.store.getLatestGitHubSnapshot(project.id) : null;
+  }
+
+  private async buildProjectDetail(
+    project: PersistedProject,
+    ticketStore: TicketStore | undefined,
+  ): Promise<ProjectDetailResponse> {
     const sourceHealth = this.adapter.getHealth();
-    const snapshot = await this.store.getLatestGitHubSnapshot(project.id);
-    const summary = this.buildProjectSummary(project, snapshot, sourceHealth);
-
-    const primaryRepoData =
-      snapshot?.data.repositories.find((r) => r.primary) ?? snapshot?.data.repositories[0];
+    const [snapshot, counts] = await Promise.all([
+      this.getProjectSnapshot(project),
+      ticketStore?.getProjectTicketCounts([project.id]),
+    ]);
+    const summary = this.buildProjectSummary(
+      project,
+      snapshot,
+      sourceHealth,
+      counts?.get(project.id),
+    );
+    const primaryRepoData = snapshot?.data.repositories.find(
+      (repo) =>
+        repo.owner.toLowerCase() === summary.primaryRepository?.owner.toLowerCase() &&
+        repo.name.toLowerCase() === summary.primaryRepository?.name.toLowerCase(),
+    );
 
     const openPullRequests = primaryRepoData ? [...primaryRepoData.openPullRequests] : [];
     const attentionIssues = primaryRepoData ? [...primaryRepoData.attentionIssues] : [];
@@ -541,7 +624,9 @@ export class ProjectService {
     project: PersistedProject,
     snapshot: PersistedGitHubSnapshot | null,
     sourceHealth: GitHubSourceHealth,
+    ticketCounts: ProjectTicketCounts = projectTicketCountsSchema.parse({}),
   ): ProjectSummary {
+    let hasMatchingSnapshot = false;
     const repoSummaries: ProjectRepositorySummary[] = project.repositories.map((repoConfig) => {
       const repoData = snapshot?.data.repositories.find(
         (r) =>
@@ -549,6 +634,7 @@ export class ProjectService {
           r.name.toLowerCase() === repoConfig.name.toLowerCase(),
       );
 
+      hasMatchingSnapshot ||= repoData !== undefined;
       const freshness: GitHubFreshness = !sourceHealth.configured
         ? 'unavailable'
         : (repoData?.freshness ?? 'unavailable');
@@ -558,7 +644,7 @@ export class ProjectService {
         name: repoConfig.name,
         primary: repoConfig.primary,
         snapshot: repoData?.snapshot ?? null,
-        ciState: repoData?.ciState ?? ('unknown' as CiState),
+        ciState: repoData?.ciState ?? 'unknown',
         latestCi: repoData?.latestCi ?? null,
         openPrCount: repoData ? repoData.openPrCount : null,
         openPrHasMore: repoData?.openPrHasMore ?? false,
@@ -573,29 +659,83 @@ export class ProjectService {
 
     const primaryRepository = repoSummaries.find((r) => r.primary) ?? repoSummaries[0] ?? null;
 
-    const attention: ProjectAttentionSummary = snapshot?.data.attention ?? {
-      failingCi: null,
-      openPullRequests: null,
-      attentionIssues: null,
-      attentionIssuesHasMore: false,
-    };
-
-    const freshness: GitHubFreshness = !sourceHealth.configured
-      ? 'unavailable'
-      : (snapshot?.freshness ?? 'unavailable');
-
     return {
       id: project.id,
       name: project.name,
       description: project.description ?? null,
       configured: project.configured,
+      status: project.status,
+      keyPrefix: project.keyPrefix,
+      sortOrder: project.sortOrder,
+      externalSource: project.externalSource,
+      externalId: project.externalId,
+      externalUrl: project.externalUrl,
+      ticketCounts,
+      createdAt: project.createdAt,
+      updatedAt: project.updatedAt,
       repositories: repoSummaries,
       primaryRepository,
-      attention,
-      freshness,
-      lastFetchedAt: snapshot?.collectedAt ?? null,
+      attention: this.computeAttention(repoSummaries),
+      freshness: this.computeFreshness(repoSummaries),
+      lastFetchedAt: hasMatchingSnapshot ? snapshot!.collectedAt : null,
     };
   }
+}
+
+function projectNotFound(): ResourceError {
+  return new ResourceError(404, 'project_not_found', 'Project was not found');
+}
+
+export function registerProjectRoutes(
+  app: FastifyInstance,
+  service?: ProjectService,
+  ticketStore?: TicketStore,
+): void {
+  app.get('/api/projects', async (request) => {
+    const { includeArchived } = parseRequest(projectsQuerySchema, request.query, 'invalid_query');
+    return projectsResponseSchema.parse(
+      service
+        ? await service.list(includeArchived, ticketStore)
+        : {
+            projects: [],
+            sourceHealth: { configured: false, available: false },
+            generatedAt: new Date().toISOString(),
+          },
+    );
+  });
+
+  app.post('/api/projects', async (request, reply) => {
+    if (!service) throw projectNotFound();
+    const input = parseRequest(createProjectInputSchema, request.body, 'invalid_body');
+    const response = projectDetailResponseSchema.parse(
+      await service.createProject(input, ticketStore),
+    );
+    return reply.code(201).send(response);
+  });
+
+  app.get<{ Params: { projectId: string } }>('/api/projects/:projectId', async (request) => {
+    const projectId = parseRequest(projectIdSchema, request.params.projectId, 'invalid_id');
+    const response = await service?.get(projectId, ticketStore);
+    if (!response) throw projectNotFound();
+    return projectDetailResponseSchema.parse(response);
+  });
+
+  app.patch<{ Params: { projectId: string } }>('/api/projects/:projectId', async (request) => {
+    const projectId = parseRequest(projectIdSchema, request.params.projectId, 'invalid_id');
+    const input = parseRequest(updateProjectInputSchema, request.body, 'invalid_body');
+    const response = await service?.updateProject(projectId, input, ticketStore);
+    if (!response) throw projectNotFound();
+    return projectDetailResponseSchema.parse(response);
+  });
+
+  app.delete<{ Params: { projectId: string } }>(
+    '/api/projects/:projectId',
+    async (request, reply) => {
+      const projectId = parseRequest(projectIdSchema, request.params.projectId, 'invalid_id');
+      if (!(await service?.deleteProject(projectId))) throw projectNotFound();
+      return reply.code(204).send();
+    },
+  );
 }
 
 export interface ProjectsRuntimeEnvironment {
@@ -613,6 +753,7 @@ export interface ProjectsRuntimeOptions {
   readonly config: AppConfig;
   readonly logger?: StructuredLogger;
   readonly store?: ProjectStore;
+  readonly ticketStore?: TicketStore;
   readonly source?: GitHubProjectSource;
   readonly pool?: Pool;
 }
@@ -677,6 +818,7 @@ export function createProjectsRuntime(options: ProjectsRuntimeOptions): Projects
     store,
     adapter,
     projectConfig,
+    ticketStore: options.ticketStore,
     refreshIntervalMs: intervalMs,
     logger,
   });

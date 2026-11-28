@@ -124,6 +124,12 @@ export {
   gitHubWebhookHealthSchema,
   projectAttentionSummarySchema,
   projectConfigSchema,
+  createProjectInputSchema,
+  updateProjectInputSchema,
+  projectStatusSchema,
+  projectKeyPrefixSchema,
+  projectTicketCountsSchema,
+  projectsQuerySchema,
   projectDescriptionSchema,
   projectDetailResponseSchema,
   projectDetailSchema,
@@ -148,6 +154,10 @@ export {
   type GitHubWebhookDeliveryOutcome,
   type GitHubWebhookDeliveryRecord,
   type GitHubWebhookHealth,
+  type CreateProjectInput,
+  type UpdateProjectInput,
+  type ProjectStatus,
+  type ProjectTicketCounts,
   type ProjectAttentionSummary,
   type ProjectConfig,
   type ProjectDetail,
@@ -173,3 +183,5 @@ export {
   type ChangePasswordInput,
   type LoginInput,
 } from './auth.js';
+
+export * from './tickets.js';

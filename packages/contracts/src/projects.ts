@@ -43,42 +43,71 @@ export const projectRepositoryConfigSchema = z
   })
   .strict();
 
-export const projectConfigSchema = z
-  .object({
-    id: projectIdSchema,
-    name: projectDisplayNameSchema,
-    description: projectDescriptionSchema.optional(),
-    attentionLabels: z.array(attentionLabelSchema).max(20).optional().default([]),
-    repositories: z
-      .array(projectRepositoryConfigSchema)
-      .min(1, 'at least one repository is required')
-      .max(10, 'maximum 10 repositories allowed per project'),
-  })
-  .strict()
-  .superRefine((data, ctx) => {
-    const primaryCount = data.repositories.filter((repo) => repo.primary).length;
-    if (primaryCount !== 1) {
+export const projectStatusSchema = z.enum(['idea', 'planned', 'active', 'shipped', 'archived']);
+export const projectKeyPrefixSchema = z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/);
+
+const projectRepositoriesSchema = z
+  .array(projectRepositoryConfigSchema)
+  .max(10, 'maximum 10 repositories allowed per project')
+  .superRefine((repositories, ctx) => {
+    if (repositories.length > 0 && repositories.filter((repo) => repo.primary).length !== 1) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'project must specify exactly one primary repository',
-        path: ['repositories'],
       });
     }
 
     const seen = new Set<string>();
-    for (let index = 0; index < data.repositories.length; index += 1) {
-      const repo = data.repositories[index]!;
+    for (const [index, repo] of repositories.entries()) {
       const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`;
       if (seen.has(key)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           message: `duplicate repository ${repo.owner}/${repo.name}`,
-          path: ['repositories', index],
+          path: [index],
         });
       }
       seen.add(key);
     }
   });
+
+const projectFields = {
+  name: projectDisplayNameSchema,
+  description: projectDescriptionSchema,
+  attentionLabels: z.array(attentionLabelSchema).max(20),
+  repositories: projectRepositoriesSchema,
+};
+
+export const projectConfigSchema = z.strictObject({
+  ...projectFields,
+  id: projectIdSchema,
+  description: projectDescriptionSchema.optional(),
+  attentionLabels: projectFields.attentionLabels.default([]),
+});
+
+const editableProjectSchema = z.strictObject({
+  ...projectFields,
+  description: projectDescriptionSchema.nullish(),
+  status: projectStatusSchema,
+  keyPrefix: projectKeyPrefixSchema.nullish(),
+  sortOrder: z.int32(),
+  externalSource: z.string().trim().min(1).max(100).nullish(),
+  externalId: z.string().trim().min(1).max(255).nullish(),
+  externalUrl: z
+    .url({ protocol: /^https?$/ })
+    .max(2048)
+    .nullish(),
+});
+
+export const createProjectInputSchema = editableProjectSchema.extend({
+  id: projectIdSchema,
+  status: projectStatusSchema.default('active'),
+  sortOrder: editableProjectSchema.shape.sortOrder.default(0),
+  attentionLabels: projectFields.attentionLabels.default([]),
+  repositories: projectRepositoriesSchema.default([]),
+});
+
+export const updateProjectInputSchema = editableProjectSchema.partial();
 
 export const projectsConfigFileSchema = z
   .object({
@@ -210,11 +239,39 @@ export const projectRepositorySummarySchema = z
   })
   .strict();
 
+const countSchema = z.number().int().nonnegative().default(0);
+
+export const projectTicketCountsSchema = z.strictObject({
+  total: countSchema,
+  backlog: countSchema,
+  ready: countSchema,
+  inProgress: countSchema,
+  review: countSchema,
+  done: countSchema,
+  blocked: countSchema,
+});
+
+export const projectsQuerySchema = z.strictObject({
+  includeArchived: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((value) => value === 'true'),
+});
+
 export const projectSummarySchema = z
   .object({
     id: projectIdSchema,
     name: projectDisplayNameSchema,
     description: z.string().nullable().optional(),
+    status: projectStatusSchema.default('active'),
+    keyPrefix: projectKeyPrefixSchema.nullable().default(null),
+    sortOrder: editableProjectSchema.shape.sortOrder.default(0),
+    externalSource: z.string().optional(),
+    externalId: z.string().optional(),
+    externalUrl: z.string().optional(),
+    ticketCounts: projectTicketCountsSchema.prefault({}),
+    createdAt: z.iso.datetime().optional(),
+    updatedAt: z.iso.datetime().optional(),
     configured: z.boolean(),
     repositories: z.array(projectRepositorySummarySchema),
     primaryRepository: projectRepositorySummarySchema.nullable().optional(),
@@ -295,6 +352,10 @@ export const gitHubWebhookHealthSchema = z
   .strict();
 
 export type AttentionLabel = z.infer<typeof attentionLabelSchema>;
+export type ProjectStatus = z.infer<typeof projectStatusSchema>;
+export type ProjectTicketCounts = z.infer<typeof projectTicketCountsSchema>;
+export type CreateProjectInput = z.infer<typeof createProjectInputSchema>;
+export type UpdateProjectInput = z.infer<typeof updateProjectInputSchema>;
 export type ProjectId = z.infer<typeof projectIdSchema>;
 export type ProjectRepositoryConfig = z.infer<typeof projectRepositoryConfigSchema>;
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;

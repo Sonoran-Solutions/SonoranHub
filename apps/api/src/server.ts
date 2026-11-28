@@ -10,6 +10,7 @@ import { parseAllowedOrigins } from './cors.js';
 import { PostgresMachineStore } from './machines.js';
 import { PostgresMachineActionStore } from './actions.js';
 import { createProjectsRuntime } from './projects.js';
+import { PostgresTicketStore } from './ticketStore.js';
 import { resolveWebDistDir } from './staticSpa.js';
 import { createStructuredLogger, loadConfig } from '@sonoran-hub/config';
 import pg from 'pg';
@@ -52,6 +53,7 @@ const projects = createProjectsRuntime({
   config,
   logger,
   pool: machinePool,
+  ticketStore: machinePool ? new PostgresTicketStore(machinePool) : undefined,
 });
 
 const authStore = machinePool ? new PostgresAuthStore(machinePool) : new InMemoryAuthStore();
@@ -128,8 +130,8 @@ try {
     });
   }
 
-  await app.listen({ host, port });
   await projects.start();
+  await app.listen({ host, port });
   await capacity.start();
   await webhookRetention.start();
   let shuttingDown = false;

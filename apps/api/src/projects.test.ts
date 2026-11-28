@@ -94,7 +94,7 @@ describe('ProjectService & Store', () => {
     ],
   };
 
-  it('reconciles projects and gathers normalized GitHub snapshots', async () => {
+  it('seeds projects and gathers normalized GitHub snapshots', async () => {
     const store = new InMemoryProjectStore();
     const source = new FakeGitHubProjectSource();
     source.setRepository({

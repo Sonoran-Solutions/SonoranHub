@@ -21,8 +21,6 @@ import {
   machineActionResponseSchema,
   machineActionsResponseSchema,
   machinesResponseSchema,
-  projectDetailResponseSchema,
-  projectsResponseSchema,
   serviceHealthSchema,
   type CapacitySnapshot,
 } from '@sonoran-hub/contracts';
@@ -51,7 +49,10 @@ import {
   type MachineStore,
 } from './machines.js';
 import { type MachineActionStore } from './actions.js';
-import { type ProjectService } from './projects.js';
+import { registerProjectRoutes, type ProjectService } from './projects.js';
+import { sendResourceError } from './resourceErrors.js';
+import type { TicketStore } from './ticketStore.js';
+import { registerTicketRoutes } from './tickets.js';
 import { createStaticSpaHandler, isReservedBackendPath } from './staticSpa.js';
 import { registerGitHubWebhookRoutes } from './webhooks.js';
 import {
@@ -65,6 +66,7 @@ const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 export interface BuildAppOptions {
   readonly capacityService?: CapacityService;
   readonly projectService?: ProjectService;
+  readonly ticketStore?: TicketStore;
   readonly allowedOrigins?: readonly string[];
   readonly machineStore?: MachineStore;
   readonly machineActionStore?: MachineActionStore;
@@ -525,42 +527,11 @@ export function buildApp(
     },
   );
 
-  app.get('/api/projects', async (_request, reply) => {
-    const service = options.projectService;
-    if (!service) {
-      return projectsResponseSchema.parse({
-        projects: [],
-        sourceHealth: { configured: false, available: false },
-        generatedAt: new Date().toISOString(),
-      });
-    }
-
-    try {
-      return projectsResponseSchema.parse(await service.list());
-    } catch {
-      reply.code(503);
-      return { error: { code: 'projects_unavailable', message: 'Project data is unavailable' } };
-    }
-  });
-
-  app.get<{ Params: { projectId: string } }>('/api/projects/:projectId', async (request, reply) => {
-    const service = options.projectService;
-    if (!service) {
-      reply.code(404);
-      return { error: { code: 'project_not_found', message: 'Project was not found' } };
-    }
-
-    try {
-      const response = await service.get(request.params.projectId);
-      if (!response) {
-        reply.code(404);
-        return { error: { code: 'project_not_found', message: 'Project was not found' } };
-      }
-      return projectDetailResponseSchema.parse(response);
-    } catch {
-      reply.code(503);
-      return { error: { code: 'projects_unavailable', message: 'Project data is unavailable' } };
-    }
+  app.register(async (routes) => {
+    routes.setErrorHandler(sendResourceError);
+    const ticketStore = options.ticketStore ?? options.projectService?.ticketStore;
+    registerProjectRoutes(routes, options.projectService, ticketStore);
+    registerTicketRoutes(routes, ticketStore);
   });
 
   app.setNotFoundHandler(async (request, reply) => {

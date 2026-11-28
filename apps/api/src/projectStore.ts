@@ -1,20 +1,33 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 
 import type {
+  CreateProjectInput,
   GitHubFreshness,
   ProjectAttentionSummary,
   ProjectConfig,
   ProjectRepositoryConfig,
+  ProjectStatus,
+  UpdateProjectInput,
 } from '@sonoran-hub/contracts';
 import type { NormalizedRepositoryResult } from '@sonoran-hub/github';
+
+import { inTransaction, isPostgresError } from './postgres.js';
+import { ResourceError } from './resourceErrors.js';
+import { deriveProjectKeyPrefix, InMemoryTicketStore } from './ticketStore.js';
 
 export interface PersistedProject {
   readonly id: string;
   readonly name: string;
-  readonly description?: string | null;
+  readonly description: string | null;
   readonly attentionLabels: readonly string[];
   readonly configured: boolean;
   readonly repositories: readonly ProjectRepositoryConfig[];
+  readonly status: ProjectStatus;
+  readonly keyPrefix: string | null;
+  readonly sortOrder: number;
+  readonly externalSource?: string;
+  readonly externalId?: string;
+  readonly externalUrl?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -33,45 +46,51 @@ export interface PersistedGitHubSnapshot {
 }
 
 export interface ProjectStore {
-  reconcileProjects(configuredProjects: readonly ProjectConfig[]): Promise<void>;
+  seedProjectsIfMissing(configuredProjects: readonly ProjectConfig[]): Promise<void>;
   getProject(projectId: string): Promise<PersistedProject | null>;
   listProjects(options?: { configuredOnly?: boolean }): Promise<readonly PersistedProject[]>;
+  createProject(input: CreateProjectInput): Promise<PersistedProject>;
+  updateProject(projectId: string, input: UpdateProjectInput): Promise<PersistedProject | null>;
+  deleteProject(projectId: string): Promise<boolean>;
   saveGitHubSnapshot(snapshot: PersistedGitHubSnapshot): Promise<void>;
   getLatestGitHubSnapshot(projectId: string): Promise<PersistedGitHubSnapshot | null>;
 }
 
+function seededProject(config: ProjectConfig): CreateProjectInput {
+  return {
+    ...config,
+    status: 'active',
+    keyPrefix: deriveProjectKeyPrefix(config.id),
+    sortOrder: 0,
+  };
+}
+
+function projectConflict(error?: unknown): never {
+  if (error === undefined || isPostgresError(error, '23505', 'projects_external_unique_idx')) {
+    throw new ResourceError(
+      409,
+      'project_external_conflict',
+      'Project external reference already exists',
+    );
+  }
+  if (isPostgresError(error, '23505', 'projects_pkey')) {
+    throw new ResourceError(409, 'project_conflict', 'Project ID already exists');
+  }
+  throw error;
+}
+
 export class InMemoryProjectStore implements ProjectStore {
   private readonly projects = new Map<string, PersistedProject>();
+  private readonly excludedSeeds = new Set<string>();
   private readonly snapshots = new Map<string, PersistedGitHubSnapshot[]>();
+  private readonly nextTicketNumbers = new Map<string, number>();
+  readonly ticketStore = new InMemoryTicketStore(this);
 
-  async reconcileProjects(configuredProjects: readonly ProjectConfig[]): Promise<void> {
-    const configuredIdSet = new Set(configuredProjects.map((p) => p.id));
-    const now = new Date().toISOString();
-
-    // Mark missing projects as configured = false
-    for (const [id, project] of this.projects.entries()) {
-      if (!configuredIdSet.has(id) && project.configured) {
-        this.projects.set(id, {
-          ...project,
-          configured: false,
-          updatedAt: now,
-        });
-      }
-    }
-
-    // Upsert configured projects
+  async seedProjectsIfMissing(configuredProjects: readonly ProjectConfig[]): Promise<void> {
     for (const config of configuredProjects) {
-      const existing = this.projects.get(config.id);
-      this.projects.set(config.id, {
-        id: config.id,
-        name: config.name,
-        description: config.description ?? null,
-        attentionLabels: config.attentionLabels ?? [],
-        configured: true,
-        repositories: config.repositories,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      });
+      if (!this.projects.has(config.id) && !this.excludedSeeds.has(config.id)) {
+        await this.createProject(seededProject(config));
+      }
     }
   }
 
@@ -82,12 +101,104 @@ export class InMemoryProjectStore implements ProjectStore {
   async listProjects(
     options: { configuredOnly?: boolean } = {},
   ): Promise<readonly PersistedProject[]> {
-    const all = Array.from(this.projects.values());
-    const filtered = options.configuredOnly !== false ? all.filter((p) => p.configured) : all;
-    return filtered.sort((a, b) => a.name.localeCompare(b.name));
+    return [...this.projects.values()]
+      .filter((project) => options.configuredOnly === false || project.configured)
+      .sort(
+        (a, b) =>
+          a.sortOrder - b.sortOrder || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+      );
+  }
+
+  async createProject(input: CreateProjectInput): Promise<PersistedProject> {
+    if (this.projects.has(input.id)) {
+      throw new ResourceError(409, 'project_conflict', 'Project ID already exists');
+    }
+    this.checkExternalReference(input.id, input.externalSource, input.externalId);
+    const now = new Date().toISOString();
+    const project = {
+      ...input,
+      description: input.description ?? null,
+      keyPrefix: input.keyPrefix ?? null,
+      externalSource: input.externalSource ?? undefined,
+      externalId: input.externalId ?? undefined,
+      externalUrl: input.externalUrl ?? undefined,
+      configured: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.projects.set(project.id, project);
+    return project;
+  }
+
+  async updateProject(
+    projectId: string,
+    input: UpdateProjectInput,
+  ): Promise<PersistedProject | null> {
+    const existing = this.projects.get(projectId);
+    if (!existing) return null;
+
+    const updated = {
+      ...existing,
+      ...input,
+      externalSource:
+        input.externalSource === undefined
+          ? existing.externalSource
+          : (input.externalSource ?? undefined),
+      externalId:
+        input.externalId === undefined ? existing.externalId : (input.externalId ?? undefined),
+      externalUrl:
+        input.externalUrl === undefined ? existing.externalUrl : (input.externalUrl ?? undefined),
+      updatedAt: new Date().toISOString(),
+    };
+    this.checkExternalReference(projectId, updated.externalSource, updated.externalId);
+    this.projects.set(projectId, updated);
+    return updated;
+  }
+
+  async deleteProject(projectId: string): Promise<boolean> {
+    if (!this.projects.delete(projectId)) return false;
+    this.excludedSeeds.add(projectId);
+    this.snapshots.delete(projectId);
+    this.nextTicketNumbers.delete(projectId);
+    this.ticketStore.deleteProjectTickets(projectId);
+    return true;
+  }
+
+  hasProject(projectId: string): boolean {
+    return this.projects.has(projectId);
+  }
+
+  allocateTicketKey(projectId: string, isKeyTaken: (key: string) => boolean): string | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+
+    const prefix = project.keyPrefix ?? deriveProjectKeyPrefix(projectId);
+    let number = this.nextTicketNumbers.get(projectId) ?? 1;
+    while (isKeyTaken(`${prefix}-${number}`)) number += 1;
+    this.nextTicketNumbers.set(projectId, number + 1);
+    if (project.keyPrefix === null) this.projects.set(projectId, { ...project, keyPrefix: prefix });
+    return `${prefix}-${number}`;
+  }
+
+  private checkExternalReference(
+    id: string,
+    source?: string | null,
+    externalId?: string | null,
+  ): void {
+    if (source == null || externalId == null) return;
+    for (const project of this.projects.values()) {
+      if (
+        project.id !== id &&
+        project.externalSource === source &&
+        project.externalId === externalId
+      ) {
+        projectConflict();
+      }
+    }
   }
 
   async saveGitHubSnapshot(snapshot: PersistedGitHubSnapshot): Promise<void> {
+    if (!this.projects.has(snapshot.projectId)) return;
     const list = this.snapshots.get(snapshot.projectId) ?? [];
     list.unshift(snapshot);
     // Keep bounded history in memory
@@ -103,156 +214,196 @@ export class InMemoryProjectStore implements ProjectStore {
   }
 }
 
+interface ProjectRow {
+  id: string;
+  name: string;
+  description: string | null;
+  attention_labels: string[];
+  configured: boolean;
+  status: ProjectStatus;
+  key_prefix: string | null;
+  sort_order: number;
+  external_source: string | null;
+  external_id: string | null;
+  external_url: string | null;
+  created_at: Date;
+  updated_at: Date;
+  repositories: ProjectRepositoryConfig[];
+}
+
+const projectSelect = `
+  SELECT projects.*, COALESCE((
+    SELECT jsonb_agg(jsonb_build_object('owner', owner, 'name', name, 'primary', is_primary)
+                     ORDER BY is_primary DESC, name ASC, owner ASC)
+    FROM project_repositories WHERE project_id = projects.id
+  ), '[]'::jsonb) AS repositories
+  FROM projects`;
+
+function readProject(row: ProjectRow): PersistedProject {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    attentionLabels: row.attention_labels,
+    configured: row.configured,
+    repositories: row.repositories,
+    status: row.status,
+    keyPrefix: row.key_prefix,
+    sortOrder: row.sort_order,
+    externalSource: row.external_source ?? undefined,
+    externalId: row.external_id ?? undefined,
+    externalUrl: row.external_url ?? undefined,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+function projectValues(
+  project: Pick<PersistedProject, 'id' | 'name' | 'attentionLabels' | 'status' | 'sortOrder'> &
+    Pick<
+      CreateProjectInput,
+      'description' | 'keyPrefix' | 'externalSource' | 'externalId' | 'externalUrl'
+    >,
+): unknown[] {
+  return [
+    project.id,
+    project.name,
+    project.description ?? null,
+    JSON.stringify(project.attentionLabels),
+    project.status,
+    project.keyPrefix ?? null,
+    project.sortOrder,
+    project.externalSource ?? null,
+    project.externalId ?? null,
+    project.externalUrl ?? null,
+  ];
+}
+
+async function insertRepositories(
+  client: PoolClient,
+  projectId: string,
+  repositories: readonly ProjectRepositoryConfig[],
+): Promise<void> {
+  for (const repo of repositories) {
+    await client.query(
+      'INSERT INTO project_repositories (project_id, owner, name, is_primary) VALUES ($1, $2, $3, $4)',
+      [projectId, repo.owner, repo.name, repo.primary],
+    );
+  }
+}
+
+async function lockProjectSeed(client: PoolClient, projectId: string): Promise<void> {
+  // Seeding and explicit deletion must agree even when different API instances race.
+  await client.query('SELECT pg_advisory_xact_lock(708, hashtext($1))', [projectId]);
+}
+
 export class PostgresProjectStore implements ProjectStore {
   constructor(private readonly pool: Pool) {}
 
-  async reconcileProjects(configuredProjects: readonly ProjectConfig[]): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-
-      const configuredIds = configuredProjects.map((p) => p.id);
-
-      // 1. Mark missing projects as unconfigured
-      if (configuredIds.length > 0) {
-        await client.query(
-          `UPDATE projects
-           SET configured = false, updated_at = now()
-           WHERE configured = true AND NOT (id = ANY($1::text[]))`,
-          [configuredIds],
+  async seedProjectsIfMissing(configuredProjects: readonly ProjectConfig[]): Promise<void> {
+    for (const config of configuredProjects) {
+      await inTransaction(this.pool, async (client) => {
+        await lockProjectSeed(client, config.id);
+        const result = await client.query(
+          `INSERT INTO projects (id, name, description, attention_labels, status, key_prefix, sort_order,
+                                  external_source, external_id, external_url)
+           SELECT $1, $2, $3, $4::jsonb, $5, $6, $7::integer, $8, $9, $10
+           WHERE NOT EXISTS (SELECT FROM project_seed_exclusions WHERE id = $1)
+           ON CONFLICT (id) DO NOTHING`,
+          projectValues(seededProject(config)),
         );
-      } else {
-        await client.query(
-          `UPDATE projects SET configured = false, updated_at = now() WHERE configured = true`,
-        );
-      }
-
-      // 2. Upsert configured projects & their repositories
-      for (const config of configuredProjects) {
-        await client.query(
-          `INSERT INTO projects (id, name, description, attention_labels, configured, updated_at)
-           VALUES ($1, $2, $3, $4::jsonb, true, now())
-           ON CONFLICT (id) DO UPDATE SET
-             name = EXCLUDED.name,
-             description = EXCLUDED.description,
-             attention_labels = EXCLUDED.attention_labels,
-             configured = true,
-             updated_at = now()`,
-          [
-            config.id,
-            config.name,
-            config.description ?? null,
-            JSON.stringify(config.attentionLabels ?? []),
-          ],
-        );
-
-        // Delete removed repos for this project
-        await client.query('DELETE FROM project_repositories WHERE project_id = $1', [config.id]);
-
-        // Insert current repositories
-        for (const repo of config.repositories) {
-          await client.query(
-            `INSERT INTO project_repositories (project_id, owner, name, is_primary)
-             VALUES ($1, $2, $3, $4)`,
-            [config.id, repo.owner, repo.name, repo.primary],
-          );
-        }
-      }
-
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+        if (result.rowCount) await insertRepositories(client, config.id, config.repositories);
+      });
     }
   }
 
   async getProject(projectId: string): Promise<PersistedProject | null> {
-    const projectResult = await this.pool.query(
-      `SELECT id, name, description, attention_labels, configured, created_at, updated_at
-       FROM projects
-       WHERE id = $1`,
-      [projectId],
-    );
+    return this.readProject(this.pool, projectId);
+  }
 
-    if (projectResult.rowCount === 0) {
-      return null;
-    }
-
-    const row = projectResult.rows[0];
-    const repoResult = await this.pool.query(
-      `SELECT owner, name, is_primary
-       FROM project_repositories
-       WHERE project_id = $1
-       ORDER BY is_primary DESC, name ASC`,
-      [projectId],
-    );
-
-    return {
-      id: row.id,
-      name: row.name,
-      description: row.description,
-      attentionLabels: row.attention_labels ?? [],
-      configured: row.configured,
-      repositories: repoResult.rows.map((r) => ({
-        owner: r.owner,
-        name: r.name,
-        primary: r.is_primary,
-      })),
-      createdAt: row.created_at.toISOString(),
-      updatedAt: row.updated_at.toISOString(),
-    };
+  private async readProject(
+    db: Pool | PoolClient,
+    projectId: string,
+  ): Promise<PersistedProject | null> {
+    const result = await db.query<ProjectRow>(`${projectSelect} WHERE id = $1`, [projectId]);
+    return result.rows[0] ? readProject(result.rows[0]) : null;
   }
 
   async listProjects(
     options: { configuredOnly?: boolean } = {},
   ): Promise<readonly PersistedProject[]> {
-    const filterSql = options.configuredOnly !== false ? 'WHERE configured = true' : '';
-    const projectsResult = await this.pool.query(
-      `SELECT id, name, description, attention_labels, configured, created_at, updated_at
-       FROM projects
-       ${filterSql}
-       ORDER BY name ASC, id ASC`,
+    const result = await this.pool.query<ProjectRow>(
+      `${projectSelect} WHERE (NOT $1::boolean OR configured) ORDER BY sort_order, name, id`,
+      [options.configuredOnly !== false],
     );
+    return result.rows.map(readProject);
+  }
 
-    if (projectsResult.rowCount === 0) {
-      return [];
-    }
-
-    const reposResult = await this.pool.query(
-      `SELECT project_id, owner, name, is_primary
-       FROM project_repositories
-       ORDER BY is_primary DESC, name ASC`,
-    );
-
-    const reposByProjectId = new Map<string, ProjectRepositoryConfig[]>();
-    for (const r of reposResult.rows) {
-      const list = reposByProjectId.get(r.project_id) ?? [];
-      list.push({
-        owner: r.owner,
-        name: r.name,
-        primary: r.is_primary,
+  async createProject(input: CreateProjectInput): Promise<PersistedProject> {
+    try {
+      return await inTransaction(this.pool, async (client) => {
+        await client.query(
+          `INSERT INTO projects (id, name, description, attention_labels, status, key_prefix, sort_order,
+                                  external_source, external_id, external_url)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10)`,
+          projectValues(input),
+        );
+        await insertRepositories(client, input.id, input.repositories);
+        return (await this.readProject(client, input.id))!;
       });
-      reposByProjectId.set(r.project_id, list);
+    } catch (error) {
+      projectConflict(error);
     }
+  }
 
-    return projectsResult.rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      description: row.description,
-      attentionLabels: row.attention_labels ?? [],
-      configured: row.configured,
-      repositories: reposByProjectId.get(row.id) ?? [],
-      createdAt: row.created_at.toISOString(),
-      updatedAt: row.updated_at.toISOString(),
-    }));
+  async updateProject(
+    projectId: string,
+    input: UpdateProjectInput,
+  ): Promise<PersistedProject | null> {
+    try {
+      return await inTransaction(this.pool, async (client) => {
+        const locked = await client.query('SELECT id FROM projects WHERE id = $1 FOR UPDATE', [
+          projectId,
+        ]);
+        if (!locked.rowCount) return null;
+
+        const existing = (await this.readProject(client, projectId))!;
+        await client.query(
+          `UPDATE projects SET name = $2, description = $3, attention_labels = $4::jsonb,
+             status = $5, key_prefix = $6, sort_order = $7, external_source = $8, external_id = $9,
+             external_url = $10, updated_at = now()
+           WHERE id = $1`,
+          projectValues({ ...existing, ...input }),
+        );
+        if (input.repositories !== undefined) {
+          await client.query('DELETE FROM project_repositories WHERE project_id = $1', [projectId]);
+          await insertRepositories(client, projectId, input.repositories);
+        }
+        return this.readProject(client, projectId);
+      });
+    } catch (error) {
+      projectConflict(error);
+    }
+  }
+
+  async deleteProject(projectId: string): Promise<boolean> {
+    return inTransaction(this.pool, async (client) => {
+      await lockProjectSeed(client, projectId);
+      const result = await client.query('DELETE FROM projects WHERE id = $1', [projectId]);
+      if (!result.rowCount) return false;
+      await client.query(
+        'INSERT INTO project_seed_exclusions (id) VALUES ($1) ON CONFLICT DO NOTHING',
+        [projectId],
+      );
+      return true;
+    });
   }
 
   async saveGitHubSnapshot(snapshot: PersistedGitHubSnapshot): Promise<void> {
     await this.pool.query(
       `INSERT INTO project_github_snapshots (id, project_id, collected_at, freshness, data, error)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb)`,
+       SELECT $1, id, $3, $4, $5::jsonb, $6::jsonb
+       FROM projects WHERE id = $2 FOR KEY SHARE`,
       [
         snapshot.id,
         snapshot.projectId,
@@ -269,7 +420,7 @@ export class PostgresProjectStore implements ProjectStore {
       `SELECT id, project_id, collected_at, freshness, data, error, created_at
        FROM project_github_snapshots
        WHERE project_id = $1
-       ORDER BY collected_at DESC, created_at DESC
+       ORDER BY collected_at DESC, created_at DESC, id DESC
        LIMIT 1`,
       [projectId],
     );
