@@ -28,16 +28,32 @@ export interface UpsertOwnerAccountInput {
   readonly now?: Date;
 }
 
+export interface EnsureOwnerAccountInput extends UpsertOwnerAccountInput {
+  readonly forceReset?: boolean;
+}
+
+export interface UpdatePasswordResult {
+  readonly account: OwnerAccountRecord;
+  readonly revokedSessions: number;
+}
+
 export interface AuthStore {
   hasOwnerAccount(): Promise<boolean>;
   getOwnerByUsername(username: string): Promise<OwnerAccountRecord | null>;
   getOwnerById(id: string): Promise<OwnerAccountRecord | null>;
+  ensureOwnerAccount(input: EnsureOwnerAccountInput): Promise<OwnerAccountRecord>;
   upsertOwnerAccount(input: UpsertOwnerAccountInput): Promise<OwnerAccountRecord>;
   updateOwnerPasswordHash(
     accountId: string,
     passwordHash: string,
     now?: Date,
   ): Promise<OwnerAccountRecord | null>;
+  updatePasswordAndRevokeOtherSessions(
+    accountId: string,
+    passwordHash: string,
+    exceptSessionId: string,
+    now?: Date,
+  ): Promise<UpdatePasswordResult | null>;
   createSession(session: UserSessionRecord): Promise<UserSessionRecord>;
   getSessionByTokenHash(tokenHash: string): Promise<UserSessionRecord | null>;
   touchSession(sessionId: string, lastSeenAt: Date): Promise<void>;
@@ -71,6 +87,26 @@ export class InMemoryAuthStore implements AuthStore {
   async getOwnerById(id: string): Promise<OwnerAccountRecord | null> {
     const account = this.accountsById.get(id);
     return account ? { ...account } : null;
+  }
+
+  async ensureOwnerAccount(input: EnsureOwnerAccountInput): Promise<OwnerAccountRecord> {
+    const id = input.id ?? DEFAULT_OWNER_ACCOUNT_ID;
+    const now = input.now ?? new Date();
+    const existing = this.accountsById.get(id);
+    if (existing && !input.forceReset) {
+      return { ...existing };
+    }
+
+    const record = await this.upsertOwnerAccount({
+      id,
+      username: input.username,
+      passwordHash: input.passwordHash,
+      now,
+    });
+    if (input.forceReset) {
+      await this.revokeAllSessions(id, now);
+    }
+    return record;
   }
 
   async upsertOwnerAccount(input: UpsertOwnerAccountInput): Promise<OwnerAccountRecord> {
@@ -111,6 +147,22 @@ export class InMemoryAuthStore implements AuthStore {
     };
     this.accountsById.set(accountId, updated);
     return { ...updated };
+  }
+
+  async updatePasswordAndRevokeOtherSessions(
+    accountId: string,
+    passwordHash: string,
+    exceptSessionId: string,
+    now: Date = new Date(),
+  ): Promise<UpdatePasswordResult | null> {
+    const updated = await this.updateOwnerPasswordHash(accountId, passwordHash, now);
+    if (!updated) {
+      return null;
+    }
+    const revokedSessions = await this.revokeAllSessions(accountId, now, {
+      exceptSessionId,
+    });
+    return { account: updated, revokedSessions };
   }
 
   async createSession(session: UserSessionRecord): Promise<UserSessionRecord> {
@@ -251,6 +303,63 @@ export class PostgresAuthStore implements AuthStore {
     return row ? mapOwnerAccountRow(row) : null;
   }
 
+  async ensureOwnerAccount(input: EnsureOwnerAccountInput): Promise<OwnerAccountRecord> {
+    const id = input.id ?? DEFAULT_OWNER_ACCOUNT_ID;
+    const nowIso = (input.now ?? new Date()).toISOString();
+
+    if (!input.forceReset) {
+      const inserted = await this.pool.query<OwnerAccountRow>(
+        `INSERT INTO owner_accounts (id, username, password_hash, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id, username, password_hash, created_at, updated_at`,
+        [id, input.username, input.passwordHash, nowIso],
+      );
+      const insertedRow = inserted.rows[0];
+      if (insertedRow) {
+        return mapOwnerAccountRow(insertedRow);
+      }
+
+      const existing = await this.getOwnerById(id);
+      if (!existing) {
+        throw new Error('Failed to ensure owner account');
+      }
+      return existing;
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query<OwnerAccountRow>(
+        `INSERT INTO owner_accounts (id, username, password_hash, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)
+         ON CONFLICT (id) DO UPDATE SET
+           username = EXCLUDED.username,
+           password_hash = EXCLUDED.password_hash,
+           updated_at = EXCLUDED.updated_at
+         RETURNING id, username, password_hash, created_at, updated_at`,
+        [id, input.username, input.passwordHash, nowIso],
+      );
+      const row = result.rows[0];
+      if (!row) {
+        throw new Error('Failed to force-reset owner account');
+      }
+      await client.query(
+        `UPDATE user_sessions
+         SET revoked_at = $2
+         WHERE account_id = $1 AND revoked_at IS NULL`,
+        [id, nowIso],
+      );
+      await client.query('COMMIT');
+      return mapOwnerAccountRow(row);
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async upsertOwnerAccount(input: UpsertOwnerAccountInput): Promise<OwnerAccountRecord> {
     const id = input.id ?? DEFAULT_OWNER_ACCOUNT_ID;
     const nowIso = (input.now ?? new Date()).toISOString();
@@ -285,6 +394,47 @@ export class PostgresAuthStore implements AuthStore {
     );
     const row = result.rows[0];
     return row ? mapOwnerAccountRow(row) : null;
+  }
+
+  async updatePasswordAndRevokeOtherSessions(
+    accountId: string,
+    passwordHash: string,
+    exceptSessionId: string,
+    now: Date = new Date(),
+  ): Promise<UpdatePasswordResult | null> {
+    const nowIso = now.toISOString();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const accountResult = await client.query<OwnerAccountRow>(
+        `UPDATE owner_accounts
+         SET password_hash = $2, updated_at = $3
+         WHERE id = $1
+         RETURNING id, username, password_hash, created_at, updated_at`,
+        [accountId, passwordHash, nowIso],
+      );
+      const row = accountResult.rows[0];
+      if (!row) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const revokeResult = await client.query(
+        `UPDATE user_sessions
+         SET revoked_at = $2
+         WHERE account_id = $1 AND revoked_at IS NULL AND id <> $3`,
+        [accountId, nowIso, exceptSessionId],
+      );
+      await client.query('COMMIT');
+      return {
+        account: mapOwnerAccountRow(row),
+        revokedSessions: revokeResult.rowCount ?? 0,
+      };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async createSession(session: UserSessionRecord): Promise<UserSessionRecord> {

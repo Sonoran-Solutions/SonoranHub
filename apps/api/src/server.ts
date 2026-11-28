@@ -113,13 +113,15 @@ app.addHook('onClose', async () => {
 try {
   const bootstrapUsername = process.env.SONORAN_OWNER_USERNAME?.trim();
   const bootstrapPasswordHash = process.env.SONORAN_OWNER_PASSWORD_HASH?.trim();
+  const forceReset = process.env.SONORAN_OWNER_FORCE_RESET?.trim().toLowerCase() === 'true';
   if (bootstrapUsername && bootstrapPasswordHash) {
     await authService.ensureOwnerAccount({
       username: bootstrapUsername,
       passwordHash: bootstrapPasswordHash,
+      forceReset,
     });
     logger.info('auth.owner_bootstrapped', {
-      metadata: { username: bootstrapUsername },
+      metadata: { username: bootstrapUsername, forceReset },
     });
   } else if (bootstrapUsername || bootstrapPasswordHash) {
     logger.warn('auth.owner_bootstrap_incomplete', {

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 
-import { hashPassword, hashSessionToken } from './auth.js';
+import { AuthService, hashPassword, hashSessionToken } from './auth.js';
 import { PostgresAuthStore } from './authStore.js';
 
 const { Pool } = pg;
@@ -91,6 +91,61 @@ describe.skipIf(!hasDatabase)('PostgresAuthStore', () => {
     expect(await store.revokeSessionById(session1.id, touchedAt)).toBe(true);
     expect(await store.revokeSessionById(session1.id, touchedAt)).toBe(false);
     expect(await store.listActiveSessions(account.id, touchedAt)).toHaveLength(0);
+  });
+
+  it('preserves password changes across ensureOwnerAccount, supports forceReset, and updates password atomically (H1, L2)', async () => {
+    await pool?.query('TRUNCATE TABLE user_sessions, owner_accounts CASCADE');
+
+    const now = new Date('2026-11-28T14:00:00.000Z');
+    const authService = new AuthService({
+      store,
+      now: () => now,
+    });
+
+    const initialPassword = 'initial-postgres-password-123';
+    const initialHash = await hashPassword(initialPassword);
+    const created = await authService.ensureOwnerAccount({
+      username: 'owner',
+      passwordHash: initialHash,
+    });
+    expect(created.passwordHash).toBe(initialHash);
+
+    const { session: sessionA } = await authService.createSessionForAccount(created.id, 'Client-A');
+    const { session: sessionB } = await authService.createSessionForAccount(created.id, 'Client-B');
+
+    // Atomic password change revokes other sessions while preserving current session
+    const rotatedPassword = 'rotated-postgres-password-456';
+    const changeResult = await authService.changePassword({
+      accountId: created.id,
+      currentSessionId: sessionA.id,
+      currentPassword: initialPassword,
+      newPassword: rotatedPassword,
+    });
+    expect(changeResult).toEqual({ ok: true, revokedSessions: 1 });
+
+    const activeAfterChange = await store.listActiveSessions(created.id, now);
+    expect(activeAfterChange.map((s) => s.id)).toEqual([sessionA.id]);
+    expect(activeAfterChange.map((s) => s.id)).not.toContain(sessionB.id);
+
+    const afterChange = await store.getOwnerById(created.id);
+    expect(afterChange).not.toBeNull();
+    expect(afterChange?.passwordHash).not.toBe(initialHash);
+
+    // Re-running startup bootstrap without forceReset preserves the rotated password hash
+    const ensured = await authService.ensureOwnerAccount({
+      username: 'owner',
+      passwordHash: initialHash,
+    });
+    expect(ensured.passwordHash).toBe(afterChange?.passwordHash);
+
+    // Explicit forceReset overwrites the hash AND revokes all remaining sessions atomically
+    const resetAccount = await authService.ensureOwnerAccount({
+      username: 'owner',
+      passwordHash: initialHash,
+      forceReset: true,
+    });
+    expect(resetAccount.passwordHash).toBe(initialHash);
+    expect(await store.listActiveSessions(created.id, now)).toHaveLength(0);
   });
 
   afterAll(async () => {

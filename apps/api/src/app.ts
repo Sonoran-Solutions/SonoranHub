@@ -63,6 +63,10 @@ import { GitHubRefreshCoordinator } from './refreshCoordinator.js';
 
 const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
+interface ApiRouteConfig {
+  readonly publicAuth?: boolean;
+}
+
 export interface BuildAppOptions {
   readonly capacityService?: CapacityService;
   readonly projectService?: ProjectService;
@@ -164,6 +168,16 @@ export function buildApp(
       }
     }
 
+    const rawUrl = request.raw.url ?? request.url;
+    if (!rawUrl.startsWith('/')) {
+      return reply.code(400).send({
+        error: {
+          code: 'invalid_request_target',
+          message: 'Request target must be an origin-form path',
+        },
+      });
+    }
+
     if (request.method === 'OPTIONS') {
       if (origin !== undefined && allowedOrigins.has(origin)) {
         reply.header('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
@@ -173,14 +187,18 @@ export function buildApp(
       return reply.code(204).send();
     }
 
-    const pathname = extractPathname(request.raw.url ?? request.url);
-    if (!isApiPath(pathname)) {
+    const matchedRouteUrl = request.routeOptions?.url;
+    const rawPathname = extractPathname(rawUrl);
+    const decodedPathname = decodePathname(rawPathname);
+    const isApiRequest =
+      (typeof matchedRouteUrl === 'string' && isApiPath(matchedRouteUrl)) ||
+      isApiPath(rawPathname) ||
+      (decodedPathname !== null && isApiPath(decodedPathname));
+    if (!isApiRequest) {
       return;
     }
 
-    if (pathname === '/api/auth' || pathname.startsWith('/api/auth/')) {
-      reply.header('cache-control', 'no-store');
-    }
+    reply.header('cache-control', 'no-store');
 
     if (STATE_CHANGING_METHODS.has(request.method) && origin !== undefined) {
       const allowed = isAllowedCsrfOrigin({
@@ -201,10 +219,8 @@ export function buildApp(
       }
     }
 
-    const isPublicApiRoute =
-      (request.method === 'GET' && pathname === '/api/auth/session') ||
-      (request.method === 'POST' && pathname === '/api/auth/login');
-    if (isPublicApiRoute) {
+    const routeConfig = request.routeOptions?.config as ApiRouteConfig | undefined;
+    if (routeConfig?.publicAuth === true) {
       return;
     }
 
@@ -227,7 +243,7 @@ export function buildApp(
     });
   });
 
-  app.get('/api/auth/session', async (request) => {
+  app.get('/api/auth/session', { config: { publicAuth: true } }, async (request) => {
     const configured = await authService.isConfigured();
     const auth = await authService.authenticateCookie(request.headers.cookie);
     if (!auth) {
@@ -245,7 +261,7 @@ export function buildApp(
     });
   });
 
-  app.post('/api/auth/login', async (request, reply) => {
+  app.post('/api/auth/login', { config: { publicAuth: true } }, async (request, reply) => {
     const parsed = loginInputSchema.safeParse(request.body);
     if (!parsed.success) {
       reply.code(400);
@@ -382,6 +398,15 @@ export function buildApp(
       newPassword: parsed.data.newPassword,
     });
     if (!result.ok) {
+      if (result.code === 'rate_limited') {
+        reply.code(429);
+        return {
+          error: {
+            code: 'rate_limited',
+            message: 'Too many failed password change attempts. Please try again later.',
+          },
+        };
+      }
       reply.code(401);
       return {
         error: {
@@ -535,8 +560,13 @@ export function buildApp(
   });
 
   app.setNotFoundHandler(async (request, reply) => {
-    const pathname = extractPathname(request.raw.url ?? request.url);
-    if (staticSpaHandler && !isReservedBackendPath(pathname)) {
+    const rawPathname = extractPathname(request.raw.url ?? request.url);
+    const decodedPathname = decodePathname(rawPathname);
+    if (
+      staticSpaHandler &&
+      !isReservedBackendPath(rawPathname) &&
+      (decodedPathname === null || !isReservedBackendPath(decodedPathname))
+    ) {
       return staticSpaHandler(request, reply);
     }
     reply.code(404);
@@ -587,6 +617,14 @@ function extractPathname(rawUrl: string): string {
   if (queryIndex !== -1 && queryIndex < end) end = queryIndex;
   if (hashIndex !== -1 && hashIndex < end) end = hashIndex;
   return rawUrl.slice(0, end);
+}
+
+function decodePathname(pathname: string): string | null {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
 }
 
 function isApiPath(pathname: string): boolean {

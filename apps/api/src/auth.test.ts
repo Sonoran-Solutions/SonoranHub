@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,9 +10,11 @@ import { buildApp } from './app.js';
 import {
   AuthService,
   DEFAULT_SESSION_TTL_SECONDS,
+  LoginRateLimiter,
   SESSION_COOKIE_NAME,
   hashPassword,
   isValidPasswordHash,
+  normalizeRateLimitKey,
   parseCookieSecure,
   parseSessionTtlSeconds,
   verifyPassword,
@@ -162,6 +165,100 @@ describe('Mandatory /api/* authentication gate', () => {
       configured: false,
     });
   });
+
+  it.each([
+    ['GET', '/%61pi/machines', undefined],
+    ['GET', '/%61pi/projects', undefined],
+    ['POST', '/%61pi/machines/x/actions', { kind: 'repo.status', targetId: 'repo' }],
+    ['POST', '/%61pi/auth/logout-all', undefined],
+    ['GET', '/%61pi/does-not-exist', undefined],
+  ] as const)(
+    'rejects percent-encoded unauthenticated %s %s with 401 unauthorized (C1)',
+    async (method, url, payload) => {
+      const { authService } = await seedAuthService();
+      const app = buildApp(testConfig, { authService });
+
+      const response = await app.inject({
+        method,
+        url,
+        ...(payload ? { payload } : {}),
+      });
+      await app.close();
+
+      expect(response.statusCode).toBe(401);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.json()).toEqual({
+        error: {
+          code: 'unauthorized',
+          message: 'Authentication required',
+        },
+      });
+    },
+  );
+
+  it('enforces CSRF origin checks on percent-encoded /api/* mutations (C1)', async () => {
+    const { authService, username, password } = await seedAuthService();
+    const app = buildApp(testConfig, { authService });
+
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username, password },
+    });
+    const cookie = extractSessionCookie(loginRes.headers['set-cookie']);
+
+    const evilEncodedAction = await app.inject({
+      method: 'POST',
+      url: '/%61pi/machines/x/actions',
+      headers: {
+        host: 'hub.local:3000',
+        origin: 'https://evil.example',
+        cookie,
+      },
+      payload: { kind: 'repo.status', targetId: 'repo' },
+    });
+    await app.close();
+
+    expect(evilEncodedAction.statusCode).toBe(403);
+    expect(evilEncodedAction.json()).toMatchObject({ error: { code: 'invalid_origin' } });
+  });
+
+  it('rejects full-URL HTTP request targets like GET http://127.0.0.1/api/machines (C1)', async () => {
+    const { authService } = await seedAuthService();
+    const app = buildApp(testConfig, { authService });
+
+    try {
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const address = app.server.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Expected TCP listening address');
+      }
+
+      const rawResponse = await new Promise<string>((resolve, reject) => {
+        const socket = createConnection({ host: '127.0.0.1', port: address.port }, () => {
+          socket.write(
+            'GET http://127.0.0.1/api/machines HTTP/1.1\r\n' +
+              'Host: 127.0.0.1\r\n' +
+              'Connection: close\r\n\r\n',
+          );
+        });
+        let data = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk) => {
+          data += chunk;
+        });
+        socket.on('end', () => resolve(data));
+        socket.on('error', reject);
+      });
+
+      const statusLine = rawResponse.split('\r\n')[0] ?? '';
+      expect(statusLine).toMatch(/^HTTP\/1\.1 (400|401) /);
+      expect(statusLine).not.toContain('200');
+      expect(rawResponse).toContain('invalid_request_target');
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('Auth session lifecycle, logout, logout-all, and password change', () => {
@@ -212,6 +309,15 @@ describe('Auth session lifecycle, logout, logout-all, and password change', () =
       headers: { cookie },
     });
     expect(machinesRes.statusCode).toBe(200);
+    expect(machinesRes.headers['cache-control']).toBe('no-store');
+
+    const capacityRes = await app.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie },
+    });
+    expect(capacityRes.statusCode).toBe(200);
+    expect(capacityRes.headers['cache-control']).toBe('no-store');
 
     const sessionsRes = await app.inject({
       method: 'GET',
@@ -397,6 +503,100 @@ describe('Auth session lifecycle, logout, logout-all, and password change', () =
     expect(oldLogin.statusCode).toBe(401);
     expect(newLogin.statusCode).toBe(200);
   });
+
+  it('preserves UI password changes across ensureOwnerAccount bootstrap unless forceReset is true (H1)', async () => {
+    const { authService, username, password, passwordHash } = await seedAuthService();
+    const { session } = await authService.createSessionForAccount('owner', 'Browser-1');
+
+    const changeResult = await authService.changePassword({
+      accountId: 'owner',
+      currentSessionId: session.id,
+      currentPassword: password,
+      newPassword: 'rotated-ui-password-2026',
+    });
+    expect(changeResult).toEqual({ ok: true, revokedSessions: 0 });
+
+    // Simulated server restart with original env bootstrap credentials must NOT overwrite the rotated hash.
+    await authService.ensureOwnerAccount({ username, passwordHash });
+
+    const oldAttempt = await authService.login({
+      username,
+      password,
+      ip: '198.51.100.40',
+    });
+    expect(oldAttempt).toEqual({ ok: false, code: 'invalid_credentials' });
+
+    const rotatedAttempt = await authService.login({
+      username,
+      password: 'rotated-ui-password-2026',
+      ip: '198.51.100.40',
+    });
+    expect(rotatedAttempt.ok).toBe(true);
+    if (!rotatedAttempt.ok) {
+      throw new Error('Expected rotated password login to succeed');
+    }
+
+    // Explicit forceReset overwrites the hash AND revokes all existing sessions.
+    await authService.ensureOwnerAccount({
+      username,
+      passwordHash,
+      forceReset: true,
+    });
+
+    const activeAfterForceReset = await authService.listActiveSessions('owner', session.id);
+    expect(activeAfterForceReset).toHaveLength(0);
+
+    const cookieAfterForceReset = await authService.authenticateCookie(
+      `${SESSION_COOKIE_NAME}=${rotatedAttempt.token}`,
+    );
+    expect(cookieAfterForceReset).toBeNull();
+
+    const resetAttempt = await authService.login({
+      username,
+      password,
+      ip: '198.51.100.41',
+    });
+    expect(resetAttempt.ok).toBe(true);
+  });
+
+  it('rate limits failed POST /api/auth/change-password attempts (L1)', async () => {
+    const { authService, username, password } = await seedAuthService();
+    const app = buildApp(testConfig, { authService });
+
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username, password },
+    });
+    const cookie = extractSessionCookie(loginRes.headers['set-cookie']);
+
+    for (let i = 0; i < 10; i += 1) {
+      const failed = await app.inject({
+        method: 'POST',
+        url: '/api/auth/change-password',
+        headers: { cookie },
+        payload: {
+          currentPassword: 'wrong-current-password',
+          newPassword: 'brand-new-passphrase-2026',
+        },
+      });
+      expect(failed.statusCode).toBe(401);
+    }
+
+    const rateLimited = await app.inject({
+      method: 'POST',
+      url: '/api/auth/change-password',
+      headers: { cookie },
+      payload: {
+        currentPassword: password,
+        newPassword: 'brand-new-passphrase-2026',
+      },
+    });
+    await app.close();
+
+    expect(rateLimited.statusCode).toBe(429);
+    expect(rateLimited.json()).toMatchObject({ error: { code: 'rate_limited' } });
+  });
 });
 
 describe('Login rate limiting and CSRF origin protection', () => {
@@ -453,6 +653,96 @@ describe('Login rate limiting and CSRF origin protection', () => {
       payload: { username, password },
     });
     expect(recovered.statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('enforces the 10-attempt limit under a concurrent burst of 15 parallel bad logins (M1)', async () => {
+    const { authService, username } = await seedAuthService();
+    const app = buildApp(testConfig, { authService });
+
+    const responses = await Promise.all(
+      Array.from({ length: 15 }, () =>
+        app.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          remoteAddress: '198.51.100.55',
+          payload: { username, password: 'wrong-password' },
+        }),
+      ),
+    );
+    await app.close();
+
+    const statusCodes = responses.map((response) => response.statusCode);
+    expect(statusCodes.filter((code) => code === 401)).toHaveLength(10);
+    expect(statusCodes.filter((code) => code === 429)).toHaveLength(5);
+  });
+
+  it('normalizes IPv6 addresses to /64, enforces account-wide ceiling, and bounds limiter memory (M2)', async () => {
+    expect(normalizeRateLimitKey('2001:db8:abcd:12::1')).toBe('2001:0db8:abcd:0012/64');
+    expect(normalizeRateLimitKey('2001:0db8:abcd:0012:ffff:1234:5678:9abc')).toBe(
+      '2001:0db8:abcd:0012/64',
+    );
+    expect(normalizeRateLimitKey('2001:db8:abcd:13::1')).toBe('2001:0db8:abcd:0013/64');
+    expect(normalizeRateLimitKey('::ffff:198.51.100.10')).toBe('198.51.100.10');
+    expect(normalizeRateLimitKey('pwchange:owner')).toBe('pwchange:owner');
+
+    // Bounded memory + expiry pruning on LoginRateLimiter
+    const limiter = new LoginRateLimiter(10, 60_000, 50, 10);
+    const startMs = 1_000_000;
+    for (let i = 0; i < 120; i += 1) {
+      limiter.recordFailure(`192.0.2.${i}`, startMs);
+    }
+    expect(limiter.size).toBeLessThanOrEqual(50);
+
+    // After window expiry, periodic pruning clears expired entries.
+    const afterExpiry = startMs + 60_001;
+    for (let i = 0; i < 12; i += 1) {
+      limiter.recordFailure(`198.51.100.${i}`, afterExpiry);
+    }
+    expect(limiter.size).toBeLessThanOrEqual(12);
+
+    // Rotating IPv6 interface IDs in the same /64 share one bucket
+    const { authService, username, password } = await seedAuthService();
+    const app = buildApp(testConfig, { authService });
+
+    for (let i = 1; i <= 10; i += 1) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        remoteAddress: `2001:db8:abcd:12::${i.toString(16)}`,
+        payload: { username, password: 'wrong-password' },
+      });
+      expect(res.statusCode).toBe(401);
+    }
+
+    const rotatedBlocked = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      remoteAddress: '2001:db8:abcd:12:dead:beef:cafe:1234',
+      payload: { username, password },
+    });
+    expect(rotatedBlocked.statusCode).toBe(429);
+
+    // Account-wide ceiling (30 attempts across all IPs): 10 already used above, burn 20 more across fresh IPs
+    for (let i = 0; i < 20; i += 1) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        remoteAddress: `203.0.113.${i + 1}`,
+        payload: { username, password: 'wrong-password' },
+      });
+      expect(res.statusCode).toBe(401);
+    }
+
+    const accountWideBlocked = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      remoteAddress: '203.0.113.250',
+      payload: { username, password },
+    });
+    expect(accountWideBlocked.statusCode).toBe(429);
+    expect(accountWideBlocked.json()).toMatchObject({ error: { code: 'rate_limited' } });
 
     await app.close();
   });
@@ -565,6 +855,8 @@ describe('Zero-dependency static SPA server', () => {
     expect(rootRes.statusCode).toBe(200);
     expect(rootRes.headers['content-type']).toBe('text/html; charset=utf-8');
     expect(rootRes.headers['cache-control']).toBe('no-cache');
+    expect(rootRes.headers['x-frame-options']).toBe('DENY');
+    expect(rootRes.headers['content-security-policy']).toBe("frame-ancestors 'none'");
     expect(rootRes.body).toContain('Sonoran Hub');
 
     // Immutable hashed asset + HEAD
@@ -593,6 +885,8 @@ describe('Zero-dependency static SPA server', () => {
     expect(spaFallback.statusCode).toBe(200);
     expect(spaFallback.headers['content-type']).toBe('text/html; charset=utf-8');
     expect(spaFallback.headers['cache-control']).toBe('no-cache');
+    expect(spaFallback.headers['x-frame-options']).toBe('DENY');
+    expect(spaFallback.headers['content-security-policy']).toBe("frame-ancestors 'none'");
     expect(spaFallback.body).toContain('Sonoran Hub');
 
     // Missing asset with extension returns 404 (not index.html)

@@ -181,6 +181,7 @@ async function main() {
   }
 
   try {
+    await client.query('BEGIN');
     await client.query(
       `INSERT INTO owner_accounts (id, username, password_hash, created_at, updated_at)
        VALUES ($1, $2, $3, now(), now())
@@ -190,7 +191,20 @@ async function main() {
          updated_at = now()`,
       [DEFAULT_OWNER_ACCOUNT_ID, username, passwordHash],
     );
-    console.log(`Updated owner account "${username}".`);
+    const revokeResult = await client.query(
+      `UPDATE user_sessions
+       SET revoked_at = now()
+       WHERE account_id = $1 AND revoked_at IS NULL`,
+      [DEFAULT_OWNER_ACCOUNT_ID],
+    );
+    await client.query('COMMIT');
+    const revokedCount = revokeResult.rowCount ?? 0;
+    console.log(
+      `Updated owner account "${username}" (revoked ${revokedCount} active session${revokedCount === 1 ? '' : 's'}).`,
+    );
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
   } finally {
     await client.end();
   }

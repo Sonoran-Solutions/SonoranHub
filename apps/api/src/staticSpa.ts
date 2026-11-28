@@ -105,6 +105,12 @@ export function createStaticSpaHandler(webDistDir: string): StaticSpaHandler {
       .header('x-content-type-options', 'nosniff')
       .header('content-length', String(fileStat.size));
 
+    if (ext === '.html') {
+      reply
+        .header('x-frame-options', 'DENY')
+        .header('content-security-policy', "frame-ancestors 'none'");
+    }
+
     if (method === 'HEAD') {
       return reply.send();
     }

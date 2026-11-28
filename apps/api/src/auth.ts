@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import type { ActiveSessionSummary } from '@sonoran-hub/contracts';
 
 import {
@@ -14,7 +15,12 @@ export const DEFAULT_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 export const MIN_SESSION_TTL_SECONDS = 300; // 5 minutes
 export const MAX_SESSION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
 export const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
+export const DEFAULT_LOGIN_ACCOUNT_MAX_ATTEMPTS = 30;
 export const DEFAULT_LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_RATE_LIMIT_MAX_KEYS = 10_000;
+
+const RATE_LIMIT_PRUNE_THRESHOLD = 256;
+const ACCOUNT_WIDE_LOGIN_RATE_KEY = 'account:login';
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
@@ -316,40 +322,218 @@ export function isAllowedCsrfOrigin(options: {
   }
 }
 
+function parseIpv6Groups(address: string): number[] | null {
+  const doubleColonIndex = address.indexOf('::');
+  let headParts: string[];
+  let tailParts: string[];
+
+  if (doubleColonIndex !== -1) {
+    if (address.indexOf('::', doubleColonIndex + 2) !== -1) {
+      return null;
+    }
+    const headStr = address.slice(0, doubleColonIndex);
+    const tailStr = address.slice(doubleColonIndex + 2);
+    headParts = headStr ? headStr.split(':') : [];
+    tailParts = tailStr ? tailStr.split(':') : [];
+  } else {
+    headParts = address.split(':');
+    tailParts = [];
+  }
+
+  const expandParts = (parts: string[]): number[] | null => {
+    const groups: number[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i] ?? '';
+      if (part.includes('.')) {
+        if (i !== parts.length - 1) {
+          return null;
+        }
+        const octets = part.split('.');
+        if (octets.length !== 4) {
+          return null;
+        }
+        const nums = octets.map((octet) => Number(octet));
+        if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+          return null;
+        }
+        groups.push(((nums[0] ?? 0) << 8) | (nums[1] ?? 0));
+        groups.push(((nums[2] ?? 0) << 8) | (nums[3] ?? 0));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) {
+          return null;
+        }
+        groups.push(Number.parseInt(part, 16));
+      }
+    }
+    return groups;
+  };
+
+  const headGroups = expandParts(headParts);
+  const tailGroups = expandParts(tailParts);
+  if (!headGroups || !tailGroups) {
+    return null;
+  }
+
+  if (doubleColonIndex !== -1) {
+    const missing = 8 - headGroups.length - tailGroups.length;
+    if (missing < 1) {
+      return null;
+    }
+    return [...headGroups, ...Array<number>(missing).fill(0), ...tailGroups];
+  }
+
+  return headGroups.length === 8 ? headGroups : null;
+}
+
+export function normalizeRateLimitKey(rawKey: string): string {
+  let trimmed = rawKey.trim();
+  if (!trimmed) {
+    return 'unknown';
+  }
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    trimmed = trimmed.slice(1, -1);
+  }
+  const zoneIndex = trimmed.indexOf('%');
+  const withoutZone = zoneIndex === -1 ? trimmed : trimmed.slice(0, zoneIndex);
+  const ipVersion = isIP(withoutZone);
+  if (ipVersion === 4) {
+    return withoutZone;
+  }
+  if (ipVersion !== 6) {
+    return trimmed;
+  }
+
+  const groups = parseIpv6Groups(withoutZone);
+  if (!groups) {
+    return withoutZone.toLowerCase();
+  }
+
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const high = groups[6] ?? 0;
+    const low = groups[7] ?? 0;
+    return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+  }
+
+  const prefix = groups
+    .slice(0, 4)
+    .map((group) => group.toString(16).padStart(4, '0'))
+    .join(':');
+  return `${prefix}/64`;
+}
+
 export class LoginRateLimiter {
-  private readonly failuresByIp = new Map<string, number[]>();
+  private readonly failuresByKey = new Map<string, number[]>();
+  private insertsSincePrune = 0;
 
   constructor(
     private readonly maxAttempts: number = DEFAULT_LOGIN_MAX_ATTEMPTS,
     private readonly windowMs: number = DEFAULT_LOGIN_WINDOW_MS,
+    private readonly maxKeys: number = DEFAULT_RATE_LIMIT_MAX_KEYS,
+    private readonly pruneThreshold: number = RATE_LIMIT_PRUNE_THRESHOLD,
   ) {}
 
-  isRateLimited(ip: string, nowMs: number): boolean {
-    const attempts = this.pruneIp(ip, nowMs);
+  get size(): number {
+    return this.failuresByKey.size;
+  }
+
+  isRateLimited(key: string, nowMs: number): boolean {
+    const normalizedKey = normalizeRateLimitKey(key);
+    const attempts = this.pruneKey(normalizedKey, nowMs);
     return attempts.length >= this.maxAttempts;
   }
 
-  recordFailure(ip: string, nowMs: number): void {
-    const attempts = this.pruneIp(ip, nowMs);
+  tryConsume(key: string, nowMs: number): boolean {
+    const normalizedKey = normalizeRateLimitKey(key);
+    const attempts = this.pruneKey(normalizedKey, nowMs);
+    if (attempts.length >= this.maxAttempts) {
+      return false;
+    }
+    this.storeAttempt(normalizedKey, attempts, nowMs);
+    return true;
+  }
+
+  recordFailure(key: string, nowMs: number): void {
+    const normalizedKey = normalizeRateLimitKey(key);
+    const attempts = this.pruneKey(normalizedKey, nowMs);
+    this.storeAttempt(normalizedKey, attempts, nowMs);
+  }
+
+  release(key: string, timestampMs: number): void {
+    const normalizedKey = normalizeRateLimitKey(key);
+    const existing = this.failuresByKey.get(normalizedKey);
+    if (!existing) {
+      return;
+    }
+    const index = existing.lastIndexOf(timestampMs);
+    if (index === -1) {
+      return;
+    }
+    existing.splice(index, 1);
+    if (existing.length === 0) {
+      this.failuresByKey.delete(normalizedKey);
+    }
+  }
+
+  clear(key: string): void {
+    this.failuresByKey.delete(normalizeRateLimitKey(key));
+  }
+
+  private storeAttempt(normalizedKey: string, attempts: number[], nowMs: number): void {
+    const isNewKey = !this.failuresByKey.has(normalizedKey);
+    if (isNewKey) {
+      this.insertsSincePrune += 1;
+      if (
+        this.failuresByKey.size >= this.maxKeys ||
+        (this.failuresByKey.size >= this.pruneThreshold &&
+          this.insertsSincePrune >= this.pruneThreshold)
+      ) {
+        this.pruneAllExpired(nowMs);
+        this.insertsSincePrune = 0;
+      }
+      while (this.failuresByKey.size >= this.maxKeys) {
+        const oldestKey = this.failuresByKey.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.failuresByKey.delete(oldestKey);
+      }
+    } else {
+      this.failuresByKey.delete(normalizedKey);
+    }
     attempts.push(nowMs);
-    this.failuresByIp.set(ip, attempts);
+    this.failuresByKey.set(normalizedKey, attempts);
   }
 
-  clear(ip: string): void {
-    this.failuresByIp.delete(ip);
+  private pruneAllExpired(nowMs: number): void {
+    const cutoff = nowMs - this.windowMs;
+    for (const [key, attempts] of this.failuresByKey.entries()) {
+      const recent = attempts.filter((timestamp) => timestamp > cutoff);
+      if (recent.length === 0) {
+        this.failuresByKey.delete(key);
+      } else if (recent.length !== attempts.length) {
+        this.failuresByKey.set(key, recent);
+      }
+    }
   }
 
-  private pruneIp(ip: string, nowMs: number): number[] {
-    const existing = this.failuresByIp.get(ip);
+  private pruneKey(normalizedKey: string, nowMs: number): number[] {
+    const existing = this.failuresByKey.get(normalizedKey);
     if (!existing) {
       return [];
     }
     const cutoff = nowMs - this.windowMs;
     const recent = existing.filter((timestamp) => timestamp > cutoff);
     if (recent.length === 0) {
-      this.failuresByIp.delete(ip);
+      this.failuresByKey.delete(normalizedKey);
     } else if (recent.length !== existing.length) {
-      this.failuresByIp.set(ip, recent);
+      this.failuresByKey.set(normalizedKey, recent);
     }
     return recent;
   }
@@ -379,7 +563,7 @@ export type ChangePasswordResult =
     }
   | {
       readonly ok: false;
-      readonly code: 'invalid_credentials' | 'account_not_found';
+      readonly code: 'invalid_credentials' | 'account_not_found' | 'rate_limited';
     };
 
 export interface AuthServiceOptions {
@@ -387,6 +571,7 @@ export interface AuthServiceOptions {
   readonly sessionTtlSeconds?: number;
   readonly cookieSecure?: boolean;
   readonly loginMaxAttempts?: number;
+  readonly loginAccountMaxAttempts?: number;
   readonly loginWindowMs?: number;
   readonly now?: () => Date;
 }
@@ -396,15 +581,21 @@ export class AuthService {
   readonly sessionTtlSeconds: number;
   readonly cookieSecure: boolean;
   private readonly rateLimiter: LoginRateLimiter;
+  private readonly accountRateLimiter: LoginRateLimiter;
   private readonly getNow: () => Date;
 
   constructor(options: AuthServiceOptions = {}) {
     this.store = options.store ?? new InMemoryAuthStore();
     this.sessionTtlSeconds = options.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS;
     this.cookieSecure = options.cookieSecure ?? false;
+    const windowMs = options.loginWindowMs ?? DEFAULT_LOGIN_WINDOW_MS;
     this.rateLimiter = new LoginRateLimiter(
       options.loginMaxAttempts ?? DEFAULT_LOGIN_MAX_ATTEMPTS,
-      options.loginWindowMs ?? DEFAULT_LOGIN_WINDOW_MS,
+      windowMs,
+    );
+    this.accountRateLimiter = new LoginRateLimiter(
+      options.loginAccountMaxAttempts ?? DEFAULT_LOGIN_ACCOUNT_MAX_ATTEMPTS,
+      windowMs,
     );
     this.getNow = options.now ?? (() => new Date());
   }
@@ -421,6 +612,7 @@ export class AuthService {
     readonly id?: string;
     readonly username: string;
     readonly passwordHash: string;
+    readonly forceReset?: boolean;
   }): Promise<OwnerAccountRecord> {
     const username = input.username.trim();
     if (!username) {
@@ -429,10 +621,11 @@ export class AuthService {
     if (!isValidPasswordHash(input.passwordHash)) {
       throw new Error('Owner password hash must be a valid scrypt$<N>$<r>$<p>$<salt>$<hash> value');
     }
-    return this.store.upsertOwnerAccount({
+    return this.store.ensureOwnerAccount({
       id: input.id ?? DEFAULT_OWNER_ACCOUNT_ID,
       username,
       passwordHash: input.passwordHash,
+      forceReset: input.forceReset,
       now: this.getNow(),
     });
   }
@@ -470,31 +663,39 @@ export class AuthService {
   }): Promise<LoginResult> {
     const now = this.getNow();
     const nowMs = now.getTime();
-    const rateKey = input.ip || 'unknown';
+    const rateKey = normalizeRateLimitKey(input.ip || 'unknown');
 
-    if (this.rateLimiter.isRateLimited(rateKey, nowMs)) {
+    if (
+      this.rateLimiter.isRateLimited(rateKey, nowMs) ||
+      this.accountRateLimiter.isRateLimited(ACCOUNT_WIDE_LOGIN_RATE_KEY, nowMs)
+    ) {
       return { ok: false, code: 'rate_limited' };
     }
 
+    // Reserve synchronously before any async work so concurrent login bursts cannot race past limits.
+    this.rateLimiter.recordFailure(rateKey, nowMs);
+    this.accountRateLimiter.recordFailure(ACCOUNT_WIDE_LOGIN_RATE_KEY, nowMs);
+
     const configured = await this.store.hasOwnerAccount();
     if (!configured) {
+      this.rateLimiter.release(rateKey, nowMs);
+      this.accountRateLimiter.release(ACCOUNT_WIDE_LOGIN_RATE_KEY, nowMs);
       return { ok: false, code: 'auth_unconfigured' };
     }
 
     const account = await this.store.getOwnerByUsername(input.username);
     if (!account) {
       await verifyPassword(input.password, DUMMY_PASSWORD_HASH);
-      this.rateLimiter.recordFailure(rateKey, nowMs);
       return { ok: false, code: 'invalid_credentials' };
     }
 
     const valid = await verifyPassword(input.password, account.passwordHash);
     if (!valid) {
-      this.rateLimiter.recordFailure(rateKey, nowMs);
       return { ok: false, code: 'invalid_credentials' };
     }
 
     this.rateLimiter.clear(rateKey);
+    this.accountRateLimiter.release(ACCOUNT_WIDE_LOGIN_RATE_KEY, nowMs);
     const { session, token } = await this.createSessionForAccount(
       account.id,
       input.userAgent ?? null,
@@ -564,8 +765,16 @@ export class AuthService {
     readonly currentPassword: string;
     readonly newPassword: string;
   }): Promise<ChangePasswordResult> {
+    const nowMs = this.getNow().getTime();
+    const rateKey = `pwchange:${input.accountId}`;
+
+    if (!this.rateLimiter.tryConsume(rateKey, nowMs)) {
+      return { ok: false, code: 'rate_limited' };
+    }
+
     const account = await this.store.getOwnerById(input.accountId);
     if (!account) {
+      this.rateLimiter.release(rateKey, nowMs);
       return { ok: false, code: 'account_not_found' };
     }
 
@@ -574,14 +783,20 @@ export class AuthService {
       return { ok: false, code: 'invalid_credentials' };
     }
 
+    this.rateLimiter.clear(rateKey);
     const now = this.getNow();
     const newHash = await hashPassword(input.newPassword);
-    await this.store.updateOwnerPasswordHash(account.id, newHash, now);
-    const revokedSessions = await this.store.revokeAllSessions(account.id, now, {
-      exceptSessionId: input.currentSessionId,
-    });
+    const result = await this.store.updatePasswordAndRevokeOtherSessions(
+      account.id,
+      newHash,
+      input.currentSessionId,
+      now,
+    );
+    if (!result) {
+      return { ok: false, code: 'account_not_found' };
+    }
 
-    return { ok: true, revokedSessions };
+    return { ok: true, revokedSessions: result.revokedSessions };
   }
 }
 
