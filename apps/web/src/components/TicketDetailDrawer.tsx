@@ -1,5 +1,6 @@
-import { useEffect, useId, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type {
+  MachineRunRecord,
   TicketDetail,
   TicketPriority,
   TicketStatus,
@@ -13,9 +14,21 @@ import {
   deleteTicketComment,
   deleteTicketLink,
   fetchTicketDetail,
+  fetchTicketRuns,
   updateTicket,
 } from '../api/client.js';
 import { formatRelativeTime } from '../projectsViewModel.js';
+import {
+  formatPrLinkLabel,
+  formatRunDuration,
+  formatRunExitSummary,
+  formatRunRelativeAge,
+  isSafePrUrl,
+  runStatusMeta,
+  runnerBadge,
+  slotModeBadge,
+  staleReasonCopy,
+} from '../runsViewModel.js';
 import {
   TICKET_PRIORITY_ORDER,
   TICKET_STATUS_ORDER,
@@ -29,6 +42,7 @@ import {
   type TicketUiRelation,
 } from '../ticketsViewModel.js';
 import { ModalDialog, SafeMarkdownView } from './ModalDialog.js';
+import { useLiveNow } from './RunsList.js';
 
 export interface TicketDetailDrawerProps {
   readonly open: boolean;
@@ -88,6 +102,16 @@ export function TicketDetailDrawer({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const [linkedRuns, setLinkedRuns] = useState<MachineRunRecord[]>([]);
+  const [linkedRunsLoading, setLinkedRunsLoading] = useState(false);
+  const [linkedRunsError, setLinkedRunsError] = useState<string | null>(null);
+
+  const hasRunningLinkedRun = useMemo(
+    () => linkedRuns.some((run) => run.status === 'running'),
+    [linkedRuns],
+  );
+  const runsNowMs = useLiveNow(open && hasRunningLinkedRun);
+
   const hydrateFields = (source: TicketSummary | TicketDetail) => {
     setTitle(source.title);
     setStatus(source.status);
@@ -145,6 +169,41 @@ export function TicketDetailDrawer({
       .finally(() => {
         if (!controller.signal.aborted) {
           setLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [open, ticketId]);
+
+  useEffect(() => {
+    if (!open || !ticketId) {
+      setLinkedRuns([]);
+      setLinkedRunsError(null);
+      setLinkedRunsLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLinkedRunsLoading(true);
+    setLinkedRunsError(null);
+
+    void fetchTicketRuns(ticketId, { limit: 10 }, controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        setLinkedRuns(response.runs);
+      })
+      .catch((err: unknown) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
+          return;
+        }
+        setLinkedRunsError(err instanceof Error ? err.message : 'Unable to load linked runs.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLinkedRunsLoading(false);
         }
       });
 
@@ -587,6 +646,81 @@ export function TicketDetailDrawer({
                 </button>
               </div>
             </form>
+
+            <section className="drawer-section">
+              <div className="section-heading">
+                <h3>Linked Runs ({linkedRuns.length})</h3>
+                <span className="readonly-pill">Read-only</span>
+              </div>
+              <p className="muted drawer-runs-note">
+                Read-only run telemetry — completed runs never auto-close tickets.
+              </p>
+
+              {linkedRunsLoading ? (
+                <p className="muted">Loading linked runs…</p>
+              ) : linkedRunsError ? (
+                <p className="text-danger-note" role="alert">
+                  {linkedRunsError}
+                </p>
+              ) : linkedRuns.length === 0 ? (
+                <p className="muted">No runs linked to this ticket yet.</p>
+              ) : (
+                <ul className="drawer-runs-list" role="list">
+                  {linkedRuns.map((run) => {
+                    const runStatus = runStatusMeta(run.status);
+                    const runner = runnerBadge(run.runner);
+                    const slotBadge = slotModeBadge(run.slotMode);
+                    const exitSummary = formatRunExitSummary(run);
+                    const safePrUrl = isSafePrUrl(run.prUrl) ? run.prUrl!.trim() : null;
+                    return (
+                      <li className="drawer-run-item" key={run.id}>
+                        <div className="drawer-run-header">
+                          <span className={runStatus.className}>{runStatus.label}</span>
+                          <span className={runner.className}>{runner.label}</span>
+                          {slotBadge ? (
+                            <span className={slotBadge.className}>{slotBadge.label}</span>
+                          ) : null}
+                          <strong className="drawer-run-label">{run.label}</strong>
+                        </div>
+                        <div className="drawer-run-meta">
+                          <span>{run.machineName}</span>
+                          {run.model ? <span>· {run.model}</span> : null}
+                          <span>· {formatRunDuration(run, runsNowMs)}</span>
+                          <span>· {formatRunRelativeAge(run.updatedAt, runsNowMs)}</span>
+                          {safePrUrl ? (
+                            <a
+                              aria-label={`Open ${formatPrLinkLabel(safePrUrl)} for ${run.label} on GitHub`}
+                              className="text-link"
+                              href={safePrUrl}
+                              rel="noreferrer noopener"
+                              target="_blank"
+                            >
+                              {formatPrLinkLabel(safePrUrl)} ↗
+                            </a>
+                          ) : null}
+                        </div>
+                        {run.status === 'stale' ? (
+                          <p className="run-stale-note">
+                            {staleReasonCopy(run.staleReason, run.machineStatus)}
+                          </p>
+                        ) : null}
+                        {exitSummary && run.status !== 'running' && run.status !== 'queued' ? (
+                          <p
+                            className={
+                              run.status === 'failed' || run.status === 'timed_out'
+                                ? 'run-exit-summary run-exit-summary-error'
+                                : 'run-exit-summary'
+                            }
+                          >
+                            {exitSummary}
+                          </p>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
 
             <section className="drawer-section">
               <div className="section-heading">

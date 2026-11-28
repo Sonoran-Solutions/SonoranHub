@@ -1,10 +1,24 @@
+import { useMemo } from 'react';
+
 import type { OnNavigate } from '../components/AppShell.js';
+import { useLiveNow } from '../components/RunsList.js';
 import {
   ciStateBadge,
   formatCount,
   formatRelativeTime,
   type ProjectsState,
 } from '../projectsViewModel.js';
+import {
+  formatRunDuration,
+  formatRunRelativeAge,
+  groupRuns,
+  runStatusMeta,
+  runnerBadge,
+  selectDashboardRecentRuns,
+  slotModeBadge,
+  summarizeFleetHeavySlots,
+  type RunsState,
+} from '../runsViewModel.js';
 import { projectStatusMeta, summarizePortfolio } from '../ticketsViewModel.js';
 import { CapacityStateView, useCapacity } from './CapacityPage.js';
 import {
@@ -15,11 +29,18 @@ import {
   type MachinesState,
 } from './MachinesPage.js';
 import { useProjects } from './ProjectsPage.js';
+import { useRuns } from './RunsPage.js';
 
 export function DashboardPage({ onNavigate }: { onNavigate: OnNavigate }) {
   const capacity = useCapacity();
   const machines = useMachines();
+  const runs = useRuns();
   const { state: projects } = useProjects();
+
+  const projectNameById = useMemo(
+    () => new Map((projects.data?.projects ?? []).map((project) => [project.id, project.name])),
+    [projects.data],
+  );
 
   return (
     <main className="content">
@@ -50,6 +71,19 @@ export function DashboardPage({ onNavigate }: { onNavigate: OnNavigate }) {
         <HomeProjectSummary onNavigate={onNavigate} state={projects} />
       </section>
 
+      <section aria-labelledby="home-runs-title" className="home-runs">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Operations</p>
+            <h2 id="home-runs-title">Super X Runs</h2>
+          </div>
+          <a className="text-link" href="/runs" onClick={onNavigate}>
+            Open Runs →
+          </a>
+        </div>
+        <HomeRunsSummary onNavigate={onNavigate} projectNameById={projectNameById} state={runs} />
+      </section>
+
       <section aria-labelledby="home-capacity-title" className="home-capacity">
         <div className="section-heading">
           <div>
@@ -76,6 +110,115 @@ export function DashboardPage({ onNavigate }: { onNavigate: OnNavigate }) {
         <HomeMachineSummary state={machines} />
       </section>
     </main>
+  );
+}
+
+function HomeRunsSummary({
+  state,
+  onNavigate,
+  projectNameById,
+}: {
+  readonly state: RunsState;
+  readonly onNavigate: OnNavigate;
+  readonly projectNameById: ReadonlyMap<string, string>;
+}) {
+  const runs = state.data?.runs ?? [];
+  const machines = state.data?.machines ?? [];
+  const hasRunning = useMemo(() => runs.some((run) => run.status === 'running'), [runs]);
+  const nowMs = useLiveNow(hasRunning);
+
+  if (state.status === 'loading') {
+    return <div className="state-panel">Loading runs…</div>;
+  }
+  if (state.status === 'error') {
+    return <div className="state-panel state-error">Run telemetry is unavailable.</div>;
+  }
+
+  const grouped = groupRuns(runs);
+  const fleetSlots = summarizeFleetHeavySlots(machines);
+  const recentThree = selectDashboardRecentRuns(runs, 3);
+
+  return (
+    <>
+      {state.refreshError ? (
+        <p className="refresh-status" role="status">
+          Showing the last successful runs update. Refresh failed.
+        </p>
+      ) : null}
+
+      <div className="home-runs-metrics">
+        <div className="portfolio-stat-tile">
+          <small className="muted">Running</small>
+          <strong className={grouped.running.length > 0 ? 'text-accent' : ''}>
+            {grouped.running.length}
+          </strong>
+        </div>
+        <div className="portfolio-stat-tile">
+          <small className="muted">Stale</small>
+          <strong className={grouped.stale.length > 0 ? 'text-warning' : ''}>
+            {grouped.stale.length}
+          </strong>
+        </div>
+        <div className="portfolio-stat-tile home-runs-slots-tile">
+          <small className="muted">Heavy slots</small>
+          <div className="home-runs-slots-value">
+            <strong>{fleetSlots.summaryLabel}</strong>
+            {fleetSlots.exclusiveActiveCount > 0 ? (
+              <span className="slot-mode-pill slot-mode-exclusive">Exclusive active</span>
+            ) : null}
+            {fleetSlots.exclusiveWaitingCount > 0 ? (
+              <span className="slot-mode-pill slot-mode-waiting">Exclusive waiting</span>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {recentThree.length === 0 ? (
+        <div className="state-panel state-panel-compact">
+          No runs reported yet. Active and completed agent runs will appear here automatically.
+        </div>
+      ) : (
+        <ul className="home-runs-list" role="list">
+          {recentThree.map((run) => {
+            const statusMeta = runStatusMeta(run.status);
+            const runner = runnerBadge(run.runner);
+            const slotBadge = slotModeBadge(run.slotMode);
+            const projectLabel = run.projectId
+              ? (projectNameById.get(run.projectId) ?? run.projectHint ?? run.projectId)
+              : run.projectHint;
+            return (
+              <li className="home-run-row" key={run.id}>
+                <div className="home-run-main">
+                  <div className="home-run-badges">
+                    <span className={statusMeta.className}>{statusMeta.label}</span>
+                    <span className={runner.className}>{runner.label}</span>
+                    {slotBadge ? (
+                      <span className={slotBadge.className}>{slotBadge.label}</span>
+                    ) : null}
+                  </div>
+                  <strong className="home-run-label">{run.label}</strong>
+                  <small className="muted">
+                    {run.machineName}
+                    {run.ticketKey ? ` · ${run.ticketKey}` : ''} · {formatRunDuration(run, nowMs)} ·
+                    Updated {formatRunRelativeAge(run.updatedAt, nowMs)}
+                  </small>
+                </div>
+                {run.projectId ? (
+                  <a
+                    aria-label={`Open project ${projectLabel ?? run.projectId}`}
+                    className="run-link-chip"
+                    href={`/projects/${encodeURIComponent(run.projectId)}`}
+                    onClick={onNavigate}
+                  >
+                    {projectLabel ?? run.projectId}
+                  </a>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </>
   );
 }
 

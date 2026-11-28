@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { ProjectDetail, ProjectDetailResponse } from '@sonoran-hub/contracts';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { ProjectDetail, ProjectDetailResponse, RunsResponse } from '@sonoran-hub/contracts';
 
-import { ApiError, fetchProjectDetail } from '../api/client.js';
+import { ApiError, fetchProjectDetail, fetchProjectRuns } from '../api/client.js';
 import type { OnNavigate } from '../components/AppShell.js';
 import { ProjectFormModal } from '../components/ProjectFormModal.js';
+import { RunsGroupedSections, useLiveNow } from '../components/RunsList.js';
 import { TicketBoard } from '../components/TicketBoard.js';
 import {
   ciStateBadge,
@@ -17,6 +18,11 @@ import {
   isSafeGitHubUrl,
   type ProjectDetailState,
 } from '../projectsViewModel.js';
+import {
+  DEFAULT_RUNS_POLL_INTERVAL_MS,
+  initialRunsState,
+  type RunsState,
+} from '../runsViewModel.js';
 import { projectStatusMeta } from '../ticketsViewModel.js';
 
 type CockpitTabId = 'tickets' | 'overview' | 'github' | 'runs';
@@ -220,7 +226,7 @@ export function ProjectDetailPage({
         ) : activeTab === 'github' ? (
           <GitHubTab onEditProject={() => setEditModalOpen(true)} project={project} />
         ) : (
-          <RunsTab onNavigate={onNavigate} />
+          <RunsTab onNavigate={onNavigate} projectId={project.id} />
         )}
       </div>
 
@@ -688,19 +694,68 @@ function GitHubTab({
   );
 }
 
-function RunsTab({ onNavigate }: { readonly onNavigate: OnNavigate }) {
+function RunsTab({
+  projectId,
+  onNavigate,
+}: {
+  readonly projectId: string;
+  readonly onNavigate: OnNavigate;
+}) {
+  const [state, setState] = useState<RunsState>(initialRunsState);
+
+  useEffect(() => {
+    const poller = createResourcePoller<RunsResponse>({
+      fetchData: (signal) => fetchProjectRuns(projectId, undefined, signal),
+      onState: setState,
+      intervalMs: DEFAULT_RUNS_POLL_INTERVAL_MS,
+    });
+    poller.start();
+    return () => poller.stop();
+  }, [projectId]);
+
+  const runs = state.data?.runs ?? [];
+  const hasRunning = useMemo(() => runs.some((run) => run.status === 'running'), [runs]);
+  const nowMs = useLiveNow(hasRunning);
+
   return (
-    <div className="placeholder-panel">
-      <h3>Isolated Runs</h3>
-      <p>
-        Agent run dispatch for tickets is planned for an upcoming milestone. Manage work items in
-        the Tickets tab and monitor enrolled hosts under Machines.
-      </p>
-      <div className="placeholder-actions">
-        <a className="button button-muted" href="/runs" onClick={onNavigate}>
-          Open Runs Overview →
+    <div className="project-runs-tab">
+      <div className="section-heading">
+        <div>
+          <h3>Project Runs</h3>
+          <p className="muted">
+            Read-only Super X and local heavy-slot runs linked to this project. Refreshes every 5s.
+          </p>
+        </div>
+        <a className="text-link" href="/runs" onClick={onNavigate}>
+          Open All Runs →
         </a>
       </div>
+
+      {state.status === 'loading' ? <div className="state-panel">Loading project runs…</div> : null}
+
+      {state.status === 'error' ? (
+        <div className="state-panel state-error" role="alert">
+          <strong>Project runs unavailable</strong>
+          <span>{state.message ?? 'Runs could not be loaded for this project.'}</span>
+        </div>
+      ) : null}
+
+      {state.status === 'success' && state.refreshError ? (
+        <p className="refresh-status" role="status">
+          Showing the last successful runs update. Refresh failed: {state.refreshError}
+        </p>
+      ) : null}
+
+      {state.status === 'success' ? (
+        <RunsGroupedSections
+          emptyDescription="Runs tagged with this project ID or repository hint will appear here automatically."
+          emptyTitle="No runs recorded for this project yet."
+          hideProjectLink
+          nowMs={nowMs}
+          onNavigate={onNavigate}
+          runs={runs}
+        />
+      ) : null}
     </div>
   );
 }

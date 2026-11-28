@@ -21,6 +21,8 @@ import type {
   MachinesResponse,
   ProjectDetailResponse,
   ProjectsResponse,
+  RunsQuery,
+  RunsResponse,
   TicketComment,
   TicketDetailResponse,
   TicketFilters,
@@ -489,6 +491,69 @@ export function requestMachineAction(
 
 export function fetchAction(actionId: string, signal?: AbortSignal): Promise<MachineActionRecord> {
   return apiFetch<MachineActionRecord>(`/api/actions/${encodeURIComponent(actionId)}`, { signal });
+}
+
+export function buildRunsQuery(filters?: RunsQuery): string {
+  if (!filters) {
+    return '';
+  }
+  const params = new URLSearchParams();
+  const machineId = filters.machineId?.trim();
+  if (machineId) {
+    params.set('machineId', machineId);
+  }
+  const projectId = filters.projectId?.trim();
+  if (projectId) {
+    params.set('projectId', projectId);
+  }
+  const ticketId = filters.ticketId?.trim();
+  if (ticketId) {
+    params.set('ticketId', ticketId);
+  }
+  if (filters.status !== undefined) {
+    params.set('status', filters.status);
+  }
+  const runner = filters.runner?.trim();
+  if (runner) {
+    params.set('runner', runner);
+  }
+  if (typeof filters.limit === 'number' && Number.isInteger(filters.limit) && filters.limit > 0) {
+    params.set('limit', String(filters.limit));
+  }
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : '';
+}
+
+export function fetchRuns(
+  filters?: RunsQuery,
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<RunsResponse> {
+  const query = buildRunsQuery(filters);
+  return apiFetch<RunsResponse>(`/api/runs${query}`, normalizeRequestOverrides(options));
+}
+
+export function fetchProjectRuns(
+  projectId: string,
+  filters?: Omit<RunsQuery, 'projectId'>,
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<RunsResponse> {
+  const query = buildRunsQuery(filters);
+  return apiFetch<RunsResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/runs${query}`,
+    normalizeRequestOverrides(options),
+  );
+}
+
+export function fetchTicketRuns(
+  ticketId: string,
+  filters?: Omit<RunsQuery, 'ticketId'>,
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<RunsResponse> {
+  const query = buildRunsQuery(filters);
+  return apiFetch<RunsResponse>(
+    `/api/tickets/${encodeURIComponent(ticketId)}/runs${query}`,
+    normalizeRequestOverrides(options),
+  );
 }
 
 export function fetchCapacity(signal?: AbortSignal): Promise<CapacityCurrentResponse> {

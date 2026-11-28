@@ -5,6 +5,7 @@ import {
   DEFAULT_API_BASE_URL,
   apiFetch,
   buildApiUrl,
+  buildRunsQuery,
   buildTicketFiltersQuery,
   commitLinearImport,
   createProject,
@@ -17,9 +18,12 @@ import {
   deleteTicketLink,
   fetchLinearImportStatus,
   fetchLinearProjects,
+  fetchProjectRuns,
   fetchProjectTickets,
   fetchProjects,
+  fetchRuns,
   fetchTicketDetail,
+  fetchTicketRuns,
   onUnauthorized,
   previewLinearApiImport,
   previewLinearCsvImport,
@@ -477,6 +481,134 @@ describe('M3 Linear import client helpers', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[6]?.[1]?.body))).toEqual({
       source: 'linear_csv',
       csvText,
+    });
+  });
+});
+
+describe('M4/M5 runs client helpers', () => {
+  it('builds runs query strings cleanly and ignores blank or non-positive values', () => {
+    expect(buildRunsQuery()).toBe('');
+    expect(buildRunsQuery({})).toBe('');
+    expect(buildRunsQuery({ machineId: '   ', runner: '', limit: 0 })).toBe('');
+    expect(buildRunsQuery({ limit: -5 })).toBe('');
+    expect(buildRunsQuery({ limit: 12.5 })).toBe('');
+
+    expect(
+      buildRunsQuery({
+        machineId: ' super-x ',
+        projectId: ' sonoran-hub ',
+        ticketId: '11111111-1111-4111-8111-111111111111',
+        status: 'running',
+        runner: ' codex ',
+        limit: 50,
+      }),
+    ).toBe(
+      '?machineId=super-x&projectId=sonoran-hub&ticketId=11111111-1111-4111-8111-111111111111&status=running&runner=codex&limit=50',
+    );
+  });
+
+  it('fetches global, project-scoped, and ticket-scoped runs with typed responses', async () => {
+    const sampleResponse = {
+      generatedAt: '2026-11-28T22:00:00.000Z',
+      machines: [
+        {
+          id: 'super-x',
+          name: 'Super X',
+          status: 'ONLINE' as const,
+          lastSeenAt: '2026-11-28T21:59:55.000Z',
+          heavySlots: {
+            totalSlots: 3,
+            usedSlots: 1,
+            exclusiveActive: false,
+            exclusiveWaiting: false,
+            capturedAt: '2026-11-28T21:59:55.000Z',
+          },
+        },
+      ],
+      runs: [
+        {
+          id: 'super-x:run-1',
+          runId: 'run-1',
+          machineId: 'super-x',
+          machineName: 'Super X',
+          machineStatus: 'ONLINE' as const,
+          runner: 'codex',
+          kind: 'worker',
+          label: 'Implement M45 web UI',
+          projectId: 'sonoran-hub',
+          projectHint: 'sonoran-hub',
+          ticketId: '11111111-1111-4111-8111-111111111111',
+          ticketKey: 'SON-45',
+          prUrl: 'https://github.com/Sonoran-Solutions/SonoranHub/pull/45',
+          model: 'gpt-5-codex',
+          slotMode: 'shared' as const,
+          status: 'running' as const,
+          staleReason: null,
+          startedAt: '2026-11-28T21:50:00.000Z',
+          updatedAt: '2026-11-28T21:59:55.000Z',
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(JSON.stringify(sampleResponse), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const allRuns = await fetchRuns(undefined, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(allRuns).toEqual(sampleResponse);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/runs');
+
+    await fetchRuns(
+      { machineId: 'super-x', status: 'stale', runner: 'claude', limit: 25 },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      '/api/runs?machineId=super-x&status=stale&runner=claude&limit=25',
+    );
+
+    const projectRuns = await fetchProjectRuns(
+      'sonoran hub/1',
+      { status: 'running', limit: 20 },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(projectRuns.runs).toHaveLength(1);
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      '/api/projects/sonoran%20hub%2F1/runs?status=running&limit=20',
+    );
+
+    const ticketId = '11111111-1111-4111-8111-111111111111';
+    const ticketRuns = await fetchTicketRuns(
+      ticketId,
+      { limit: 10 },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(ticketRuns.machines).toHaveLength(1);
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(`/api/tickets/${ticketId}/runs?limit=10`);
+  });
+
+  it('propagates ApiError when a runs endpoint responds with an error', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          error: { code: 'runs_unavailable', message: 'Run data is unavailable' },
+        }),
+        {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+    });
+
+    await expect(
+      fetchRuns(undefined, { baseUrl: '/api', fetchImpl: fetchMock }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 503,
+      code: 'runs_unavailable',
+      message: 'Run data is unavailable',
     });
   });
 });
