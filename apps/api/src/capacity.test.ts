@@ -5,6 +5,7 @@ import { buildApp } from './app.js';
 import type { CodexCapacitySource, GeminiCapacitySource } from '@sonoran-hub/ai-capacity';
 
 import { createCapacityRuntime, type CapacityRuntime } from './capacity.js';
+import { createAuthenticatedTestContext } from './testAuth.js';
 
 describe('API Capacity runtime', () => {
   let runtime: CapacityRuntime | undefined;
@@ -93,11 +94,20 @@ describe('API Capacity runtime', () => {
     });
 
     await runtime.start();
-    const app = buildApp(config, { capacityService: runtime.service });
-    const current = await app.inject({ method: 'GET', url: '/capacity' });
+    const auth = await createAuthenticatedTestContext();
+    const app = buildApp(config, {
+      capacityService: runtime.service,
+      authService: auth.authService,
+    });
+    const current = await app.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie: auth.cookie },
+    });
     const history = await app.inject({
       method: 'GET',
-      url: '/capacity/history?provider=codex&limit=1',
+      url: '/api/capacity/history?provider=codex&limit=1',
+      headers: { cookie: auth.cookie },
     });
     await app.close();
 
@@ -165,9 +175,21 @@ describe('API Capacity runtime', () => {
       logger: createStructuredLogger({ serviceName: config.serviceName, level: 'silent' }),
     });
     await runtime.start();
-    const app = buildApp(config, { capacityService: runtime.service });
-    const current = await app.inject({ method: 'GET', url: '/capacity' });
-    const history = await app.inject({ method: 'GET', url: '/capacity/history?provider=gemini' });
+    const auth = await createAuthenticatedTestContext();
+    const app = buildApp(config, {
+      capacityService: runtime.service,
+      authService: auth.authService,
+    });
+    const current = await app.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie: auth.cookie },
+    });
+    const history = await app.inject({
+      method: 'GET',
+      url: '/api/capacity/history?provider=gemini',
+      headers: { cookie: auth.cookie },
+    });
     await app.close();
     expect(current.statusCode).toBe(200);
     expect(
@@ -211,9 +233,21 @@ describe('API Capacity runtime', () => {
       logger: createStructuredLogger({ serviceName: config.serviceName, level: 'silent' }),
     });
     await runtime.start();
-    const app = buildApp(config, { capacityService: runtime.service });
-    const current = await app.inject({ method: 'GET', url: '/capacity' });
-    const history = await app.inject({ method: 'GET', url: '/capacity/history?provider=gemini' });
+    const auth = await createAuthenticatedTestContext();
+    const app = buildApp(config, {
+      capacityService: runtime.service,
+      authService: auth.authService,
+    });
+    const current = await app.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie: auth.cookie },
+    });
+    const history = await app.inject({
+      method: 'GET',
+      url: '/api/capacity/history?provider=gemini',
+      headers: { cookie: auth.cookie },
+    });
     await app.close();
     const serialized = `${current.body}${history.body}`;
     expect(serialized).not.toContain('upgrade_uri');

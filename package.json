@@ -15,6 +15,7 @@
     "dev:api": "pnpm --filter @sonoran-hub/api dev",
     "dev:web": "pnpm --filter @sonoran-hub/web dev",
     "db:migrate": "node scripts/migrate-db.mjs",
+    "auth:set-owner": "node scripts/set-owner-password.mjs",
     "smoke:deepseek": "pnpm build:packages && node scripts/smoke-deepseek.mjs",
     "smoke:openrouter": "pnpm build:packages && node scripts/smoke-openrouter.mjs",
     "smoke:codex": "pnpm build:packages && node scripts/smoke-codex.mjs",

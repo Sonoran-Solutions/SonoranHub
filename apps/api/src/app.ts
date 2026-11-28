@@ -1,6 +1,6 @@
 import { type IncomingMessage } from 'node:http';
 import { type Socket } from 'node:net';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 
 import {
   createCorrelationId,
@@ -10,9 +10,13 @@ import {
   type AppConfig,
 } from '@sonoran-hub/config';
 import {
+  activeSessionsResponseSchema,
+  authSessionResponseSchema,
   capacityCurrentResponseSchema,
   capacityHistoryResponseSchema,
   capacityTimestampSchema,
+  changePasswordInputSchema,
+  loginInputSchema,
   machineActionInputSchema,
   machineActionResponseSchema,
   machineActionsResponseSchema,
@@ -29,6 +33,14 @@ import {
   CapacityService,
 } from '@sonoran-hub/ai-capacity';
 
+import {
+  AuthService,
+  isAllowedCsrfOrigin,
+  serializeClearSessionCookie,
+  serializeSessionCookie,
+  type AuthenticatedSession,
+} from './auth.js';
+import { type AuthStore } from './authStore.js';
 import { DEFAULT_WEB_ORIGINS } from './cors.js';
 import {
   createAgentWebSocketServer,
@@ -40,12 +52,15 @@ import {
 } from './machines.js';
 import { type MachineActionStore } from './actions.js';
 import { type ProjectService } from './projects.js';
+import { createStaticSpaHandler, isReservedBackendPath } from './staticSpa.js';
 import { registerGitHubWebhookRoutes } from './webhooks.js';
 import {
   InMemoryGitHubWebhookDeliveryStore,
   type GitHubWebhookDeliveryStore,
 } from './webhookDeliveryStore.js';
 import { GitHubRefreshCoordinator } from './refreshCoordinator.js';
+
+const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
 export interface BuildAppOptions {
   readonly capacityService?: CapacityService;
@@ -59,6 +74,11 @@ export interface BuildAppOptions {
   readonly webhookSecret?: string;
   readonly webhookDeliveryStore?: GitHubWebhookDeliveryStore;
   readonly refreshCoordinator?: GitHubRefreshCoordinator;
+  readonly authStore?: AuthStore;
+  readonly authService?: AuthService;
+  readonly sessionTtlSeconds?: number;
+  readonly cookieSecure?: boolean;
+  readonly webDistDir?: string;
 }
 
 export function buildApp(
@@ -77,6 +97,18 @@ export function buildApp(
     },
   });
   const allowedOrigins = new Set(options.allowedOrigins ?? DEFAULT_WEB_ORIGINS);
+  const authService =
+    options.authService ??
+    new AuthService({
+      store: options.authStore,
+      sessionTtlSeconds: options.sessionTtlSeconds,
+      cookieSecure: options.cookieSecure ?? config.runtimeEnvironment === 'production',
+    });
+  const authenticatedRequests = new WeakMap<FastifyRequest, AuthenticatedSession>();
+  const staticSpaHandler = options.webDistDir
+    ? createStaticSpaHandler(options.webDistDir)
+    : undefined;
+
   const machineHub =
     options.machineHub ??
     new MachineHub({
@@ -119,16 +151,71 @@ export function buildApp(
     });
   }
 
-  app.addHook('onRequest', (request, reply, done) => {
+  app.addHook('onRequest', async (request, reply) => {
     reply.header('x-request-id', request.id);
     const origin = request.headers.origin;
     if (origin !== undefined) {
       reply.header('vary', 'Origin');
       if (allowedOrigins.has(origin)) {
         reply.header('access-control-allow-origin', origin);
+        reply.header('access-control-allow-credentials', 'true');
       }
     }
-    done();
+
+    if (request.method === 'OPTIONS') {
+      if (origin !== undefined && allowedOrigins.has(origin)) {
+        reply.header('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        reply.header('access-control-allow-headers', 'content-type');
+        reply.header('access-control-max-age', '600');
+      }
+      return reply.code(204).send();
+    }
+
+    const pathname = extractPathname(request.raw.url ?? request.url);
+    if (!isApiPath(pathname)) {
+      return;
+    }
+
+    if (pathname === '/api/auth' || pathname.startsWith('/api/auth/')) {
+      reply.header('cache-control', 'no-store');
+    }
+
+    if (STATE_CHANGING_METHODS.has(request.method) && origin !== undefined) {
+      const allowed = isAllowedCsrfOrigin({
+        origin,
+        host: request.headers.host,
+        forwardedHost: request.headers['x-forwarded-host'],
+        forwardedProto: request.headers['x-forwarded-proto'],
+        protocol: request.protocol,
+        allowedOrigins,
+      });
+      if (!allowed) {
+        return reply.code(403).send({
+          error: {
+            code: 'invalid_origin',
+            message: 'Cross-origin request rejected',
+          },
+        });
+      }
+    }
+
+    const isPublicApiRoute =
+      (request.method === 'GET' && pathname === '/api/auth/session') ||
+      (request.method === 'POST' && pathname === '/api/auth/login');
+    if (isPublicApiRoute) {
+      return;
+    }
+
+    const auth = await authService.authenticateCookie(request.headers.cookie);
+    if (!auth) {
+      return reply.code(401).send({
+        error: {
+          code: 'unauthorized',
+          message: 'Authentication required',
+        },
+      });
+    }
+    authenticatedRequests.set(request, auth);
   });
 
   app.get('/health', async () => {
@@ -138,7 +225,177 @@ export function buildApp(
     });
   });
 
-  app.get('/machines', async (_request, reply) => {
+  app.get('/api/auth/session', async (request) => {
+    const configured = await authService.isConfigured();
+    const auth = await authService.authenticateCookie(request.headers.cookie);
+    if (!auth) {
+      return authSessionResponseSchema.parse({
+        authenticated: false,
+        configured,
+      });
+    }
+    return authSessionResponseSchema.parse({
+      authenticated: true,
+      configured: true,
+      username: auth.account.username,
+      sessionId: auth.session.id,
+      expiresAt: auth.session.expiresAt,
+    });
+  });
+
+  app.post('/api/auth/login', async (request, reply) => {
+    const parsed = loginInputSchema.safeParse(request.body);
+    if (!parsed.success) {
+      reply.code(400);
+      return {
+        error: {
+          code: 'invalid_login',
+          message: 'Username and password are required',
+        },
+      };
+    }
+
+    const userAgentHeader = request.headers['user-agent'];
+    const userAgent = Array.isArray(userAgentHeader) ? userAgentHeader[0] : userAgentHeader;
+    const result = await authService.login({
+      username: parsed.data.username,
+      password: parsed.data.password,
+      ip: request.ip,
+      userAgent: userAgent ?? null,
+    });
+
+    if (!result.ok) {
+      if (result.code === 'rate_limited') {
+        reply.code(429);
+        return {
+          error: {
+            code: 'rate_limited',
+            message: 'Too many failed login attempts. Please try again later.',
+          },
+        };
+      }
+      if (result.code === 'auth_unconfigured') {
+        reply.code(503);
+        return {
+          error: {
+            code: 'auth_unconfigured',
+            message: 'Owner account is not configured',
+          },
+        };
+      }
+      reply.code(401);
+      return {
+        error: {
+          code: 'invalid_credentials',
+          message: 'Invalid username or password',
+        },
+      };
+    }
+
+    reply.header(
+      'set-cookie',
+      serializeSessionCookie(result.token, {
+        maxAgeSeconds: authService.sessionTtlSeconds,
+        secure: authService.shouldUseSecureCookie(request.headers),
+      }),
+    );
+
+    return authSessionResponseSchema.parse({
+      authenticated: true,
+      configured: true,
+      username: result.account.username,
+      sessionId: result.session.id,
+      expiresAt: result.session.expiresAt,
+    });
+  });
+
+  app.post('/api/auth/logout', async (request, reply) => {
+    const auth = authenticatedRequests.get(request);
+    if (auth) {
+      await authService.logout(auth.session.id);
+    }
+    reply.header(
+      'set-cookie',
+      serializeClearSessionCookie({
+        secure: authService.shouldUseSecureCookie(request.headers),
+      }),
+    );
+    return authSessionResponseSchema.parse({
+      authenticated: false,
+      configured: true,
+    });
+  });
+
+  app.post('/api/auth/logout-all', async (request, reply) => {
+    const auth = authenticatedRequests.get(request);
+    const revokedCount = auth ? await authService.logoutAll(auth.account.id) : 0;
+    reply.header(
+      'set-cookie',
+      serializeClearSessionCookie({
+        secure: authService.shouldUseSecureCookie(request.headers),
+      }),
+    );
+    return {
+      ok: true,
+      revokedCount,
+    };
+  });
+
+  app.get('/api/auth/sessions', async (request) => {
+    const auth = authenticatedRequests.get(request);
+    if (!auth) {
+      return activeSessionsResponseSchema.parse({ sessions: [] });
+    }
+    const sessions = await authService.listActiveSessions(auth.account.id, auth.session.id);
+    return activeSessionsResponseSchema.parse({ sessions });
+  });
+
+  app.post('/api/auth/change-password', async (request, reply) => {
+    const parsed = changePasswordInputSchema.safeParse(request.body);
+    if (!parsed.success) {
+      reply.code(400);
+      return {
+        error: {
+          code: 'invalid_password_change',
+          message: 'Current password and a new password of at least 12 characters are required',
+        },
+      };
+    }
+
+    const auth = authenticatedRequests.get(request);
+    if (!auth) {
+      reply.code(401);
+      return {
+        error: {
+          code: 'unauthorized',
+          message: 'Authentication required',
+        },
+      };
+    }
+
+    const result = await authService.changePassword({
+      accountId: auth.account.id,
+      currentSessionId: auth.session.id,
+      currentPassword: parsed.data.currentPassword,
+      newPassword: parsed.data.newPassword,
+    });
+    if (!result.ok) {
+      reply.code(401);
+      return {
+        error: {
+          code: 'invalid_credentials',
+          message: 'Current password is incorrect',
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      revokedSessions: result.revokedSessions,
+    };
+  });
+
+  app.get('/api/machines', async (_request, reply) => {
     try {
       return machinesResponseSchema.parse(await machineHub.list());
     } catch {
@@ -148,7 +405,7 @@ export function buildApp(
   });
 
   app.post<{ Params: { machineId: string } }>(
-    '/machines/:machineId/actions',
+    '/api/machines/:machineId/actions',
     async (request, reply) => {
       const parsed = machineActionInputSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -171,7 +428,7 @@ export function buildApp(
   );
 
   app.get<{ Params: { machineId: string } }>(
-    '/machines/:machineId/actions',
+    '/api/machines/:machineId/actions',
     async (request, reply) => {
       try {
         return machineActionsResponseSchema.parse({
@@ -188,7 +445,7 @@ export function buildApp(
     },
   );
 
-  app.get<{ Params: { actionId: string } }>('/actions/:actionId', async (request, reply) => {
+  app.get<{ Params: { actionId: string } }>('/api/actions/:actionId', async (request, reply) => {
     const action = await machineHub.getAction(request.params.actionId);
     if (!action) {
       reply.code(404);
@@ -197,7 +454,7 @@ export function buildApp(
     return machineActionResponseSchema.parse(action);
   });
 
-  app.get('/capacity', async (_request, reply) => {
+  app.get('/api/capacity', async (_request, reply) => {
     const service = options.capacityService;
     if (!service) {
       return capacityCurrentResponseSchema.parse({
@@ -226,7 +483,7 @@ export function buildApp(
   });
 
   app.get<{ Querystring: { provider?: string; since?: string; limit?: string } }>(
-    '/capacity/history',
+    '/api/capacity/history',
     async (request, reply) => {
       const provider = request.query.provider;
       const since = request.query.since;
@@ -268,7 +525,7 @@ export function buildApp(
     },
   );
 
-  app.get('/projects', async (_request, reply) => {
+  app.get('/api/projects', async (_request, reply) => {
     const service = options.projectService;
     if (!service) {
       return projectsResponseSchema.parse({
@@ -286,7 +543,7 @@ export function buildApp(
     }
   });
 
-  app.get<{ Params: { projectId: string } }>('/projects/:projectId', async (request, reply) => {
+  app.get<{ Params: { projectId: string } }>('/api/projects/:projectId', async (request, reply) => {
     const service = options.projectService;
     if (!service) {
       reply.code(404);
@@ -304,6 +561,20 @@ export function buildApp(
       reply.code(503);
       return { error: { code: 'projects_unavailable', message: 'Project data is unavailable' } };
     }
+  });
+
+  app.setNotFoundHandler(async (request, reply) => {
+    const pathname = extractPathname(request.raw.url ?? request.url);
+    if (staticSpaHandler && !isReservedBackendPath(pathname)) {
+      return staticSpaHandler(request, reply);
+    }
+    reply.code(404);
+    return {
+      error: {
+        code: 'not_found',
+        message: 'Route not found',
+      },
+    };
   });
 
   const upgradeHandler = (request: IncomingMessage, socket: Socket, head: Buffer) => {
@@ -336,6 +607,19 @@ export function buildApp(
   });
 
   return app;
+}
+
+function extractPathname(rawUrl: string): string {
+  const queryIndex = rawUrl.indexOf('?');
+  const hashIndex = rawUrl.indexOf('#');
+  let end = rawUrl.length;
+  if (queryIndex !== -1 && queryIndex < end) end = queryIndex;
+  if (hashIndex !== -1 && hashIndex < end) end = hashIndex;
+  return rawUrl.slice(0, end);
+}
+
+function isApiPath(pathname: string): boolean {
+  return pathname === '/api' || pathname.startsWith('/api/');
 }
 
 function publicHealth(health: ReturnType<CapacityService['getHealth']>) {

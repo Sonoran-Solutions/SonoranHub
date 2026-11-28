@@ -159,3 +159,17 @@ export {
   type ProjectsResponse,
   type ProjectSummary,
 } from './projects.js';
+
+export {
+  activeSessionSummarySchema,
+  activeSessionsResponseSchema,
+  authSessionResponseSchema,
+  authTimestampSchema,
+  changePasswordInputSchema,
+  loginInputSchema,
+  type ActiveSessionSummary,
+  type ActiveSessionsResponse,
+  type AuthSessionResponse,
+  type ChangePasswordInput,
+  type LoginInput,
+} from './auth.js';

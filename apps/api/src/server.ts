@@ -1,12 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { buildApp } from './app.js';
+import { AuthService, parseCookieSecure, parseSessionTtlSeconds } from './auth.js';
+import { InMemoryAuthStore, PostgresAuthStore } from './authStore.js';
 import { createCapacityRuntime } from './capacity.js';
 import { parseAllowedOrigins } from './cors.js';
 import { PostgresMachineStore } from './machines.js';
 import { PostgresMachineActionStore } from './actions.js';
 import { createProjectsRuntime } from './projects.js';
+import { resolveWebDistDir } from './staticSpa.js';
 import { createStructuredLogger, loadConfig } from '@sonoran-hub/config';
 import pg from 'pg';
 
@@ -50,6 +54,19 @@ const projects = createProjectsRuntime({
   pool: machinePool,
 });
 
+const authStore = machinePool ? new PostgresAuthStore(machinePool) : new InMemoryAuthStore();
+const authService = new AuthService({
+  store: authStore,
+  sessionTtlSeconds: parseSessionTtlSeconds(process.env.SONORAN_SESSION_TTL_SECONDS),
+  cookieSecure: parseCookieSecure(process.env),
+});
+
+const serverDir = path.dirname(fileURLToPath(import.meta.url));
+const webDistDir = resolveWebDistDir({
+  envValue: process.env.WEB_DIST_DIR,
+  defaultDir: path.resolve(serverDir, '../../web/dist'),
+});
+
 const webhookDeliveryStore = machinePool
   ? new PostgresGitHubWebhookDeliveryStore(machinePool)
   : new InMemoryGitHubWebhookDeliveryStore();
@@ -79,6 +96,8 @@ const app = buildApp(config, {
   webhookSecret: process.env.GITHUB_WEBHOOK_SECRET,
   webhookDeliveryStore,
   refreshCoordinator: webhookCoordinator,
+  authService,
+  webDistDir,
 });
 
 app.addHook('onClose', async () => {
@@ -90,6 +109,25 @@ app.addHook('onClose', async () => {
 });
 
 try {
+  const bootstrapUsername = process.env.SONORAN_OWNER_USERNAME?.trim();
+  const bootstrapPasswordHash = process.env.SONORAN_OWNER_PASSWORD_HASH?.trim();
+  if (bootstrapUsername && bootstrapPasswordHash) {
+    await authService.ensureOwnerAccount({
+      username: bootstrapUsername,
+      passwordHash: bootstrapPasswordHash,
+    });
+    logger.info('auth.owner_bootstrapped', {
+      metadata: { username: bootstrapUsername },
+    });
+  } else if (bootstrapUsername || bootstrapPasswordHash) {
+    logger.warn('auth.owner_bootstrap_incomplete', {
+      metadata: {
+        message:
+          'Both SONORAN_OWNER_USERNAME and SONORAN_OWNER_PASSWORD_HASH must be set for startup owner bootstrap',
+      },
+    });
+  }
+
   await app.listen({ host, port });
   await projects.start();
   await capacity.start();

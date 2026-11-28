@@ -18,6 +18,7 @@ import {
   type MachineAuditEvent,
 } from './machines.js';
 import { InMemoryMachineActionStore } from './actions.js';
+import { createAuthenticatedTestContext } from './testAuth.js';
 
 class FakeSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
@@ -666,21 +667,31 @@ describe('MachineHub typed action lifecycle', () => {
   });
 
   it('serves action records through the typed API', async () => {
+    const auth = await createAuthenticatedTestContext();
     const hub = new MachineHub({
       store: new InMemoryMachineStore(),
       actionStore: new InMemoryMachineActionStore(),
     });
     const socket = new FakeSocket();
     await connectActionAgent(hub, socket);
-    const app = buildApp(undefined, { machineHub: hub });
+    const app = buildApp(undefined, { machineHub: hub, authService: auth.authService });
     const created = await app.inject({
       method: 'POST',
-      url: '/machines/machine-actions/actions',
+      url: '/api/machines/machine-actions/actions',
+      headers: { cookie: auth.cookie },
       payload: { kind: 'repo.status', targetId: 'repo' },
     });
     const record = created.json() as MachineActionRecord;
-    const fetched = await app.inject({ method: 'GET', url: `/actions/${record.actionId}` });
-    const listed = await app.inject({ method: 'GET', url: '/machines/machine-actions/actions' });
+    const fetched = await app.inject({
+      method: 'GET',
+      url: `/api/actions/${record.actionId}`,
+      headers: { cookie: auth.cookie },
+    });
+    const listed = await app.inject({
+      method: 'GET',
+      url: '/api/machines/machine-actions/actions',
+      headers: { cookie: auth.cookie },
+    });
     await app.close();
     expect(created.statusCode).toBe(202);
     expect(fetched.statusCode).toBe(200);
@@ -689,6 +700,7 @@ describe('MachineHub typed action lifecycle', () => {
   });
 
   it('rejects targets that are not in the Agent advertised catalog before dispatch', async () => {
+    const auth = await createAuthenticatedTestContext();
     const hub = new MachineHub({
       store: new InMemoryMachineStore(),
       actionStore: new InMemoryMachineActionStore(),
@@ -696,10 +708,11 @@ describe('MachineHub typed action lifecycle', () => {
     });
     const socket = new FakeSocket();
     await connectActionAgent(hub, socket);
-    const app = buildApp(undefined, { machineHub: hub });
+    const app = buildApp(undefined, { machineHub: hub, authService: auth.authService });
     const response = await app.inject({
       method: 'POST',
-      url: '/machines/machine-actions/actions',
+      url: '/api/machines/machine-actions/actions',
+      headers: { cookie: auth.cookie },
       payload: { kind: 'repo.status', targetId: 'not-advertised' },
     });
     await app.close();

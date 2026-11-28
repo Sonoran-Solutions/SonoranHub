@@ -14,6 +14,7 @@ import { buildApp } from './app.js';
 import { loadProjectConfig, ProjectConfigurationError } from './projectConfig.js';
 import { ProjectService } from './projects.js';
 import { InMemoryProjectStore } from './projectStore.js';
+import { createAuthenticatedTestContext } from './testAuth.js';
 
 describe('Project Configuration Loader', () => {
   let tempDir: string;
@@ -607,7 +608,8 @@ describe('Projects API Endpoints', () => {
     ],
   };
 
-  it('serves GET /projects and GET /projects/:projectId', async () => {
+  it('serves GET /api/projects and GET /api/projects/:projectId', async () => {
+    const auth = await createAuthenticatedTestContext();
     const store = new InMemoryProjectStore();
     const source = new FakeGitHubProjectSource();
     source.setRepository({
@@ -632,21 +634,33 @@ describe('Projects API Endpoints', () => {
     });
     await service.start();
 
-    const app = buildApp(undefined, { projectService: service });
+    const app = buildApp(undefined, { projectService: service, authService: auth.authService });
 
-    const listRes = await app.inject({ method: 'GET', url: '/projects' });
+    const listRes = await app.inject({
+      method: 'GET',
+      url: '/api/projects',
+      headers: { cookie: auth.cookie },
+    });
     expect(listRes.statusCode).toBe(200);
     const listBody = JSON.parse(listRes.payload);
     expect(listBody.projects).toHaveLength(1);
     expect(listBody.projects[0].id).toBe('sonoran-hub');
 
-    const detailRes = await app.inject({ method: 'GET', url: '/projects/sonoran-hub' });
+    const detailRes = await app.inject({
+      method: 'GET',
+      url: '/api/projects/sonoran-hub',
+      headers: { cookie: auth.cookie },
+    });
     expect(detailRes.statusCode).toBe(200);
     const detailBody = JSON.parse(detailRes.payload);
     expect(detailBody.project.id).toBe('sonoran-hub');
     expect(detailBody.project.repositories[0].name).toBe('SonoranHub');
 
-    const notFoundRes = await app.inject({ method: 'GET', url: '/projects/unknown-project' });
+    const notFoundRes = await app.inject({
+      method: 'GET',
+      url: '/api/projects/unknown-project',
+      headers: { cookie: auth.cookie },
+    });
     expect(notFoundRes.statusCode).toBe(404);
     expect(JSON.parse(notFoundRes.payload).error.code).toBe('project_not_found');
 

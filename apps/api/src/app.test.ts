@@ -13,6 +13,7 @@ import type { CapacityCollectionResult } from '@sonoran-hub/contracts';
 
 import { buildApp } from './app.js';
 import { GitHubRefreshCoordinator } from './refreshCoordinator.js';
+import { createAuthenticatedTestContext } from './testAuth.js';
 
 describe('API health endpoint', () => {
   let app: ReturnType<typeof buildApp>;
@@ -80,8 +81,27 @@ describe('API CORS', () => {
     await app.close();
 
     expect(allowed.headers['access-control-allow-origin']).toBe('https://trusted.example');
+    expect(allowed.headers['access-control-allow-credentials']).toBe('true');
     expect(allowed.headers.vary).toBe('Origin');
     expect(arbitrary.headers['access-control-allow-origin']).toBeUndefined();
+    expect(arbitrary.headers['access-control-allow-credentials']).toBeUndefined();
+  });
+
+  it('handles OPTIONS preflight cleanly for allowed origins', async () => {
+    const app = buildApp(testConfig, { allowedOrigins: ['https://trusted.example'] });
+
+    const preflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/api/machines',
+      headers: { origin: 'https://trusted.example' },
+    });
+    await app.close();
+
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers['access-control-allow-origin']).toBe('https://trusted.example');
+    expect(preflight.headers['access-control-allow-credentials']).toBe('true');
+    expect(preflight.headers['access-control-allow-methods']).toContain('POST');
+    expect(preflight.headers['access-control-allow-headers']).toBe('content-type');
   });
 
   it('allows the documented local development origins by default', async () => {
@@ -165,13 +185,18 @@ function serviceWith(...adapters: readonly CapacityProviderAdapter[]) {
 
 describe('Capacity API', () => {
   it('returns known providers with null snapshots for an empty database', async () => {
+    const auth = await createAuthenticatedTestContext();
     const service = serviceWith(
       new TestCapacityAdapter('deepseek', testCollection('deepseek')),
       new TestCapacityAdapter('openrouter', testCollection('openrouter')),
     );
-    const app = buildApp(testConfig, { capacityService: service });
+    const app = buildApp(testConfig, { capacityService: service, authService: auth.authService });
 
-    const response = await app.inject({ method: 'GET', url: '/capacity' });
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie: auth.cookie },
+    });
     await app.close();
 
     expect(response.statusCode).toBe(200);
@@ -184,16 +209,22 @@ describe('Capacity API', () => {
   });
 
   it('returns current partial provider state and persisted history', async () => {
+    const auth = await createAuthenticatedTestContext();
     const service = serviceWith(
       new TestCapacityAdapter('deepseek', testCollection('deepseek'), false),
     );
     await service.refresh('deepseek');
-    const app = buildApp(testConfig, { capacityService: service });
+    const app = buildApp(testConfig, { capacityService: service, authService: auth.authService });
 
-    const current = await app.inject({ method: 'GET', url: '/capacity' });
+    const current = await app.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie: auth.cookie },
+    });
     const history = await app.inject({
       method: 'GET',
-      url: '/capacity/history?provider=deepseek&limit=1',
+      url: '/api/capacity/history?provider=deepseek&limit=1',
+      headers: { cookie: auth.cookie },
     });
     await app.close();
 
@@ -215,13 +246,22 @@ describe('Capacity API', () => {
   });
 
   it('validates history filters, enforces the maximum, and maps storage failures safely', async () => {
+    const auth = await createAuthenticatedTestContext();
     const service = serviceWith(
       new TestCapacityAdapter('openrouter', testCollection('openrouter')),
     );
-    const app = buildApp(testConfig, { capacityService: service });
+    const app = buildApp(testConfig, { capacityService: service, authService: auth.authService });
 
-    const invalid = await app.inject({ method: 'GET', url: '/capacity/history?limit=101' });
-    const badSince = await app.inject({ method: 'GET', url: '/capacity/history?since=tomorrow' });
+    const invalid = await app.inject({
+      method: 'GET',
+      url: '/api/capacity/history?limit=101',
+      headers: { cookie: auth.cookie },
+    });
+    const badSince = await app.inject({
+      method: 'GET',
+      url: '/api/capacity/history?since=tomorrow',
+      headers: { cookie: auth.cookie },
+    });
     await app.close();
 
     expect(invalid.statusCode).toBe(400);
@@ -240,9 +280,20 @@ describe('Capacity API', () => {
     };
     const failingCoordinator = new CapacityCoordinator(new CapacityAdapterRegistry());
     const failingService = new CapacityService(failingCoordinator, failingStore);
-    const failingApp = buildApp(testConfig, { capacityService: failingService });
-    const failingCurrent = await failingApp.inject({ method: 'GET', url: '/capacity' });
-    const failingHistory = await failingApp.inject({ method: 'GET', url: '/capacity/history' });
+    const failingApp = buildApp(testConfig, {
+      capacityService: failingService,
+      authService: auth.authService,
+    });
+    const failingCurrent = await failingApp.inject({
+      method: 'GET',
+      url: '/api/capacity',
+      headers: { cookie: auth.cookie },
+    });
+    const failingHistory = await failingApp.inject({
+      method: 'GET',
+      url: '/api/capacity/history',
+      headers: { cookie: auth.cookie },
+    });
     await failingApp.close();
 
     expect(failingCurrent.statusCode).toBe(503);
