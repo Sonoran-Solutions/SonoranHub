@@ -41,6 +41,40 @@ export function deriveProjectKeyPrefix(projectId: string): string {
   return (/^[A-Z]/.test(prefix) ? prefix : `P${prefix}`).slice(0, 6);
 }
 
+export function nextTicketNumberAfterKey(prefix: string, next: number, key: string): number {
+  if (!key.startsWith(`${prefix}-`)) return next;
+  const used = Number(key.slice(prefix.length + 1));
+  if (used >= 2_147_483_647) {
+    throw new ResourceError(
+      409,
+      'ticket_numbers_exhausted',
+      'Ticket number exceeds project capacity',
+    );
+  }
+  return Math.max(next, used + 1);
+}
+
+interface ImportedTicketOptions {
+  readonly preferredKey?: string;
+  readonly reservedKeys: ReadonlySet<string>;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly completedAt?: string;
+}
+
+interface LinearImportReferences {
+  readonly projectId: string;
+  readonly externalIds: string[];
+  readonly externalKeys: string[];
+  readonly commentIds: string[];
+}
+
+interface LinearImportState {
+  readonly tickets: Pick<TicketSummary, 'id' | 'projectId' | 'externalId' | 'externalKey'>[];
+  readonly links: Pick<TicketLinkSummary, 'sourceTicketId' | 'targetTicketId'>[];
+  readonly commentIds: string[];
+}
+
 const statusCountField = {
   backlog: 'backlog',
   ready: 'ready',
@@ -141,12 +175,19 @@ function checkExternalReference(
 }
 
 export class InMemoryTicketStore implements TicketStore {
-  private readonly tickets = new Map<string, TicketSummary>();
-  private readonly ticketKeys = new Set<string>();
-  private readonly comments = new Map<string, TicketComment>();
-  private readonly links = new Map<string, TicketLinkSummary>();
+  private tickets = new Map<string, TicketSummary>();
+  private ticketKeys = new Set<string>();
+  private comments = new Map<string, TicketComment>();
+  private links = new Map<string, TicketLinkSummary>();
 
   constructor(private readonly projects: InMemoryProjectStore) {}
+
+  copyDataFrom(source: InMemoryTicketStore): void {
+    this.tickets = new Map(source.tickets);
+    this.ticketKeys = new Set(source.ticketKeys);
+    this.comments = new Map(source.comments);
+    this.links = new Map(source.links);
+  }
 
   async listTickets(
     projectId: string,
@@ -175,14 +216,23 @@ export class InMemoryTicketStore implements TicketStore {
     };
   }
 
-  async createTicket(projectId: string, input: CreateTicketInput): Promise<TicketSummary | null> {
+  async createTicket(
+    projectId: string,
+    input: CreateTicketInput,
+    imported?: ImportedTicketOptions,
+  ): Promise<TicketSummary | null> {
     if (!this.projects.hasProject(projectId)) return null;
     const id = randomUUID();
     if (input.parentTicketId) {
       checkParent(id, projectId, input.parentTicketId, this.tickets.get(input.parentTicketId));
     }
     checkExternalReference(this.tickets.values(), id, input.externalSource, input.externalId);
-    const ticketKey = this.projects.allocateTicketKey(projectId, (key) => this.ticketKeys.has(key));
+    const preferred = imported?.preferredKey;
+    const ticketKey = this.projects.allocateTicketKey(
+      projectId,
+      (key) => this.ticketKeys.has(key) || (imported?.reservedKeys.has(key) ?? false),
+      preferred && !this.ticketKeys.has(preferred) ? preferred : undefined,
+    );
     if (!ticketKey) return null;
     const now = new Date().toISOString();
     const ticket: TicketSummary = {
@@ -194,9 +244,9 @@ export class InMemoryTicketStore implements TicketStore {
       externalId: input.externalId ?? undefined,
       externalKey: input.externalKey ?? undefined,
       externalUrl: input.externalUrl ?? undefined,
-      createdAt: now,
-      updatedAt: now,
-      completedAt: input.status === 'done' ? now : null,
+      createdAt: imported?.createdAt ?? now,
+      updatedAt: imported?.updatedAt ?? imported?.createdAt ?? now,
+      completedAt: input.status === 'done' ? (imported?.completedAt ?? now) : null,
     };
     this.tickets.set(id, ticket);
     this.ticketKeys.add(ticketKey);
@@ -230,6 +280,7 @@ export class InMemoryTicketStore implements TicketStore {
       ticket.externalId,
     );
     this.tickets.set(ticketId, ticket);
+    this.projects.recordMutation();
     return this.getTicket(ticketId);
   }
 
@@ -247,6 +298,7 @@ export class InMemoryTicketStore implements TicketStore {
     const ticket = this.tickets.get(ticketId);
     if (!ticket) return false;
     this.tickets.delete(ticketId);
+    this.projects.recordMutation();
     this.ticketKeys.delete(ticket.ticketKey);
     for (const child of this.tickets.values()) {
       if (child.parentTicketId === ticketId) {
@@ -262,18 +314,25 @@ export class InMemoryTicketStore implements TicketStore {
     return true;
   }
 
-  async createComment(ticketId: string, input: CreateTicketCommentInput): Promise<TicketComment> {
+  async createComment(
+    ticketId: string,
+    input: CreateTicketCommentInput,
+    createdAt = new Date().toISOString(),
+  ): Promise<TicketComment> {
     if (!this.tickets.has(ticketId)) throw ticketNotFound();
     const id = randomUUID();
     checkExternalReference(this.comments.values(), id, input.externalSource, input.externalId);
-    const now = new Date().toISOString();
-    const comment = { ...input, id, ticketId, createdAt: now, updatedAt: now };
+    const comment = { ...input, id, ticketId, createdAt, updatedAt: createdAt };
     this.comments.set(id, comment);
+    this.projects.recordMutation();
     return comment;
   }
 
   async deleteComment(ticketId: string, commentId: string): Promise<boolean> {
-    return this.comments.get(commentId)?.ticketId === ticketId && this.comments.delete(commentId);
+    if (this.comments.get(commentId)?.ticketId !== ticketId) return false;
+    this.comments.delete(commentId);
+    this.projects.recordMutation();
+    return true;
   }
 
   async createLink(ticketId: string, input: CreateTicketLinkInput): Promise<TicketLinkSummary> {
@@ -296,12 +355,16 @@ export class InMemoryTicketStore implements TicketStore {
       createdAt: new Date().toISOString(),
     };
     this.links.set(link.id, link);
+    this.projects.recordMutation();
     return link;
   }
 
   async deleteLink(ticketId: string, linkId: string): Promise<boolean> {
     const link = this.links.get(linkId);
-    return link !== undefined && this.hasEndpoint(link, ticketId) && this.links.delete(linkId);
+    if (!link || !this.hasEndpoint(link, ticketId)) return false;
+    this.links.delete(linkId);
+    this.projects.recordMutation();
+    return true;
   }
 
   async getProjectTicketCounts(
@@ -318,6 +381,61 @@ export class InMemoryTicketStore implements TicketStore {
       counts.set(ticket.projectId, projectCounts);
     }
     return counts;
+  }
+
+  async readLinearImportState(input: LinearImportReferences): Promise<LinearImportState> {
+    const externalIds = new Set(input.externalIds);
+    const externalKeys = new Set(input.externalKeys);
+    const commentIds = new Set(input.commentIds);
+    const tickets = [...this.tickets.values()].filter(
+      (ticket) =>
+        ticket.externalSource === 'linear' &&
+        ((ticket.externalId !== undefined && externalIds.has(ticket.externalId)) ||
+          (ticket.projectId === input.projectId &&
+            ticket.externalKey !== undefined &&
+            externalKeys.has(ticket.externalKey))),
+    );
+    const localIds = new Set(
+      tickets.filter((ticket) => ticket.projectId === input.projectId).map(({ id }) => id),
+    );
+    return {
+      tickets,
+      links: [...this.links.values()].filter(
+        (link) =>
+          link.kind === 'blocks' &&
+          localIds.has(link.sourceTicketId) &&
+          localIds.has(link.targetTicketId),
+      ),
+      commentIds: [...this.comments.values()].flatMap((comment) =>
+        comment.externalSource === 'linear' &&
+        comment.externalId &&
+        commentIds.has(comment.externalId)
+          ? [comment.externalId]
+          : [],
+      ),
+    };
+  }
+
+  async setImportedParent(ticketId: string, parentTicketId: string): Promise<void> {
+    const ticket = this.tickets.get(ticketId);
+    if (!ticket) throw ticketNotFound();
+    checkParent(ticketId, ticket.projectId, parentTicketId, this.tickets.get(parentTicketId));
+    this.tickets.set(ticketId, { ...ticket, parentTicketId });
+    this.projects.recordMutation();
+  }
+
+  async importComment(
+    ticketId: string,
+    input: CreateTicketCommentInput,
+    createdAt?: string,
+  ): Promise<boolean> {
+    await this.createComment(ticketId, input, createdAt);
+    return true;
+  }
+
+  async importBlockingLink(sourceTicketId: string, targetTicketId: string): Promise<boolean> {
+    await this.createLink(sourceTicketId, { targetTicketId, kind: 'blocks' });
+    return true;
   }
 
   private hasEndpoint(link: TicketLinkSummary, ticketId: string): boolean {
@@ -446,7 +564,11 @@ async function validatePostgresParent(
 }
 
 export class PostgresTicketStore implements TicketStore {
-  constructor(private readonly pool: Pool) {}
+  constructor(
+    private readonly pool: Pool,
+    private readonly transactionClient?: PoolClient,
+    private readonly lockImportMatches = false,
+  ) {}
 
   async listTickets(
     projectId: string,
@@ -513,9 +635,13 @@ export class PostgresTicketStore implements TicketStore {
     };
   }
 
-  async createTicket(projectId: string, input: CreateTicketInput): Promise<TicketSummary | null> {
+  async createTicket(
+    projectId: string,
+    input: CreateTicketInput,
+    imported?: ImportedTicketOptions,
+  ): Promise<TicketSummary | null> {
     try {
-      return await inTransaction(this.pool, async (client) => {
+      const create = async (client: PoolClient) => {
         const {
           rows: [project],
         } = await client.query<{ key_prefix: string | null; next_ticket_number: number }>(
@@ -528,29 +654,51 @@ export class PostgresTicketStore implements TicketStore {
         await validatePostgresParent(client, id, projectId, input.parentTicketId);
 
         // Prefixes can overlap across projects. Claim the first free key and commit the counter with it.
-        for (let number = project.next_ticket_number; ; number += 1) {
+        let number = project.next_ticket_number;
+        let key = imported?.preferredKey;
+        for (;;) {
+          if (!key) {
+            while (number < 2_147_483_647 && imported?.reservedKeys.has(`${prefix}-${number}`))
+              number += 1;
+            key = `${prefix}-${number}`;
+            if (number >= 2_147_483_647) nextTicketNumberAfterKey(prefix, number, key);
+            number += 1;
+          }
           const {
             rows: [ticket],
           } = await client.query<TicketRow>(
             `INSERT INTO tickets (
                id, project_id, ticket_key, title, description, status, blocked, blocked_reason,
                priority, labels, sort_order, parent_ticket_id, external_source, external_id,
-               external_key, external_url, completed_at
+               external_key, external_url, created_at, updated_at, completed_at
              )
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16,
-                     CASE WHEN $6 = 'done' THEN now() END)
+                     COALESCE($17, now()), COALESCE($18, $17, now()),
+                     CASE WHEN $6 = 'done' THEN COALESCE($19, now()) END)
              ON CONFLICT (ticket_key) DO NOTHING RETURNING *`,
-            [id, projectId, `${prefix}-${number}`, ...ticketValues(input)],
+            [
+              id,
+              projectId,
+              key,
+              ...ticketValues(input),
+              imported?.createdAt,
+              imported?.updatedAt,
+              imported?.completedAt,
+            ],
           );
           if (ticket) {
             await client.query(
               'UPDATE projects SET key_prefix = $2, next_ticket_number = $3 WHERE id = $1',
-              [projectId, prefix, number + 1],
+              [projectId, prefix, nextTicketNumberAfterKey(prefix, number, key)],
             );
             return readTicket(ticket);
           }
+          key = undefined;
         }
-      });
+      };
+      return await (this.transactionClient
+        ? create(this.transactionClient)
+        : inTransaction(this.pool, create));
     } catch (error) {
       if (isPostgresError(error, '23505', 'tickets_external_unique_idx')) throw externalConflict();
       throw error;
@@ -618,6 +766,73 @@ export class PostgresTicketStore implements TicketStore {
         throw externalConflict();
       throw error;
     }
+  }
+
+  async importComment(
+    ticketId: string,
+    input: CreateTicketCommentInput,
+    createdAt?: string,
+  ): Promise<boolean> {
+    const result = await (this.transactionClient ?? this.pool).query(
+      `INSERT INTO ticket_comments (id, ticket_id, author_label, body, external_source, external_id,
+                                   created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now()), COALESCE($7, now()))
+       ON CONFLICT (external_source, external_id)
+         WHERE external_source IS NOT NULL AND external_id IS NOT NULL DO NOTHING`,
+      [
+        randomUUID(),
+        ticketId,
+        input.authorLabel,
+        input.body,
+        input.externalSource,
+        input.externalId,
+        createdAt,
+      ],
+    );
+    return Boolean(result.rowCount);
+  }
+
+  async importBlockingLink(sourceTicketId: string, targetTicketId: string): Promise<boolean> {
+    const result = await (this.transactionClient ?? this.pool).query(
+      `INSERT INTO ticket_links (id, source_ticket_id, target_ticket_id, kind)
+       VALUES ($1, $2, $3, 'blocks')
+       ON CONFLICT (source_ticket_id, target_ticket_id, kind) DO NOTHING`,
+      [randomUUID(), sourceTicketId, targetTicketId],
+    );
+    return Boolean(result.rowCount);
+  }
+
+  async setImportedParent(ticketId: string, parentTicketId: string): Promise<void> {
+    await (this.transactionClient ?? this.pool).query(
+      'UPDATE tickets SET parent_ticket_id = $2 WHERE id = $1',
+      [ticketId, parentTicketId],
+    );
+  }
+
+  async readLinearImportState(input: LinearImportReferences): Promise<LinearImportState> {
+    const db = this.transactionClient ?? this.pool;
+    const { rows: tickets } = await db.query<LinearImportState['tickets'][number]>(
+      `SELECT id, project_id AS "projectId", external_id AS "externalId", external_key AS "externalKey"
+       FROM tickets
+       WHERE external_source = 'linear'
+         AND (external_id = ANY($2::text[]) OR (project_id = $1 AND external_key = ANY($3::text[])))
+       ORDER BY id ${this.lockImportMatches ? 'FOR SHARE' : ''}`,
+      [input.projectId, input.externalIds, input.externalKeys],
+    );
+    const localIds = tickets
+      .filter((ticket) => ticket.projectId === input.projectId)
+      .map(({ id }) => id);
+    const { rows: links } = await db.query<LinearImportState['links'][number]>(
+      `SELECT source_ticket_id AS "sourceTicketId", target_ticket_id AS "targetTicketId"
+       FROM ticket_links WHERE kind = 'blocks' AND source_ticket_id = ANY($1::uuid[])
+         AND target_ticket_id = ANY($1::uuid[])`,
+      [localIds],
+    );
+    const { rows: comments } = await db.query<{ external_id: string }>(
+      "SELECT external_id FROM ticket_comments WHERE external_source = 'linear' AND external_id = ANY($1::text[])",
+      [input.commentIds],
+    );
+    return { tickets, links, commentIds: comments.map(({ external_id }) => external_id) };
   }
 
   async deleteComment(ticketId: string, commentId: string): Promise<boolean> {

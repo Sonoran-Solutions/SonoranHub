@@ -60,6 +60,9 @@ import {
   type GitHubWebhookDeliveryStore,
 } from './webhookDeliveryStore.js';
 import { GitHubRefreshCoordinator } from './refreshCoordinator.js';
+import type { LinearApiClient } from './linearImport.js';
+import { registerLinearImportRoutes } from './linearImportRoutes.js';
+import type { LinearImportStore } from './linearImportStore.js';
 
 const STATE_CHANGING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
@@ -71,6 +74,9 @@ export interface BuildAppOptions {
   readonly capacityService?: CapacityService;
   readonly projectService?: ProjectService;
   readonly ticketStore?: TicketStore;
+  readonly linearImportStore?: LinearImportStore;
+  readonly linearApiClient?: LinearApiClient;
+  readonly linearApiKey?: string;
   readonly allowedOrigins?: readonly string[];
   readonly machineStore?: MachineStore;
   readonly machineActionStore?: MachineActionStore;
@@ -558,6 +564,17 @@ export function buildApp(
     registerProjectRoutes(routes, options.projectService, ticketStore);
     registerTicketRoutes(routes, ticketStore);
   });
+
+  app.register(
+    async (routes) => {
+      registerLinearImportRoutes(routes, {
+        apiClient: options.linearApiClient,
+        serverApiKey: options.linearApiKey ?? process.env.LINEAR_API_KEY,
+        store: options.linearImportStore,
+      });
+    },
+    { prefix: '/api/imports/linear', logLevel: 'silent' },
+  );
 
   app.setNotFoundHandler(async (request, reply) => {
     const rawPathname = extractPathname(request.raw.url ?? request.url);

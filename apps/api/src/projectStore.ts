@@ -13,7 +13,11 @@ import type { NormalizedRepositoryResult } from '@sonoran-hub/github';
 
 import { inTransaction, isPostgresError } from './postgres.js';
 import { ResourceError } from './resourceErrors.js';
-import { deriveProjectKeyPrefix, InMemoryTicketStore } from './ticketStore.js';
+import {
+  deriveProjectKeyPrefix,
+  InMemoryTicketStore,
+  nextTicketNumberAfterKey,
+} from './ticketStore.js';
 
 export interface PersistedProject {
   readonly id: string;
@@ -80,10 +84,12 @@ function projectConflict(error?: unknown): never {
 }
 
 export class InMemoryProjectStore implements ProjectStore {
-  private readonly projects = new Map<string, PersistedProject>();
+  private projects = new Map<string, PersistedProject>();
   private readonly excludedSeeds = new Set<string>();
   private readonly snapshots = new Map<string, PersistedGitHubSnapshot[]>();
-  private readonly nextTicketNumbers = new Map<string, number>();
+  private nextTicketNumbers = new Map<string, number>();
+  private revision = 0;
+  private importQueue = Promise.resolve();
   readonly ticketStore = new InMemoryTicketStore(this);
 
   async seedProjectsIfMissing(configuredProjects: readonly ProjectConfig[]): Promise<void> {
@@ -127,6 +133,7 @@ export class InMemoryProjectStore implements ProjectStore {
       updatedAt: now,
     };
     this.projects.set(project.id, project);
+    this.recordMutation();
     return project;
   }
 
@@ -152,6 +159,7 @@ export class InMemoryProjectStore implements ProjectStore {
     };
     this.checkExternalReference(projectId, updated.externalSource, updated.externalId);
     this.projects.set(projectId, updated);
+    this.recordMutation();
     return updated;
   }
 
@@ -161,6 +169,7 @@ export class InMemoryProjectStore implements ProjectStore {
     this.snapshots.delete(projectId);
     this.nextTicketNumbers.delete(projectId);
     this.ticketStore.deleteProjectTickets(projectId);
+    this.recordMutation();
     return true;
   }
 
@@ -168,16 +177,69 @@ export class InMemoryProjectStore implements ProjectStore {
     return this.projects.has(projectId);
   }
 
-  allocateTicketKey(projectId: string, isKeyTaken: (key: string) => boolean): string | null {
+  allocateTicketKey(
+    projectId: string,
+    isKeyTaken: (key: string) => boolean,
+    preferredKey?: string,
+  ): string | null {
     const project = this.projects.get(projectId);
     if (!project) return null;
 
     const prefix = project.keyPrefix ?? deriveProjectKeyPrefix(projectId);
     let number = this.nextTicketNumbers.get(projectId) ?? 1;
-    while (isKeyTaken(`${prefix}-${number}`)) number += 1;
-    this.nextTicketNumbers.set(projectId, number + 1);
+    let key = preferredKey;
+    if (!key) {
+      while (number < 2_147_483_647 && isKeyTaken(`${prefix}-${number}`)) number += 1;
+      key = `${prefix}-${number}`;
+    }
+    this.nextTicketNumbers.set(projectId, nextTicketNumberAfterKey(prefix, number, key));
     if (project.keyPrefix === null) this.projects.set(projectId, { ...project, keyPrefix: prefix });
-    return `${prefix}-${number}`;
+    this.recordMutation();
+    return key;
+  }
+
+  recordMutation(): void {
+    this.revision += 1;
+  }
+
+  runImport<T>(operation: (staged: InMemoryProjectStore) => Promise<T>): Promise<T> {
+    const result = this.importQueue.then(async () => {
+      const revision = this.revision;
+      const staged = new InMemoryProjectStore();
+      staged.projects = new Map(this.projects);
+      staged.nextTicketNumbers = new Map(this.nextTicketNumbers);
+      staged.ticketStore.copyDataFrom(this.ticketStore);
+      const imported = await operation(staged);
+      if (revision !== this.revision) {
+        throw new ResourceError(
+          409,
+          'import_conflict',
+          'Project or ticket data changed during import',
+        );
+      }
+      this.ticketStore.copyDataFrom(staged.ticketStore);
+      this.projects = staged.projects;
+      this.nextTicketNumbers = staged.nextTicketNumbers;
+      this.recordMutation();
+      return imported;
+    });
+    this.importQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  async findLinearImportProject(
+    projectId: string | undefined,
+    externalId: string,
+  ): Promise<PersistedProject | null> {
+    if (projectId) return this.getProject(projectId);
+    return (
+      [...this.projects.values()].find(
+        (project) => project.externalSource === 'linear' && project.externalId === externalId,
+      ) ?? null
+    );
   }
 
   private checkExternalReference(
@@ -298,7 +360,11 @@ async function lockProjectSeed(client: PoolClient, projectId: string): Promise<v
 }
 
 export class PostgresProjectStore implements ProjectStore {
-  constructor(private readonly pool: Pool) {}
+  constructor(
+    private readonly pool: Pool,
+    private readonly transactionClient?: PoolClient,
+    private readonly lockImportMatches = false,
+  ) {}
 
   async seedProjectsIfMissing(configuredProjects: readonly ProjectConfig[]): Promise<void> {
     for (const config of configuredProjects) {
@@ -318,7 +384,22 @@ export class PostgresProjectStore implements ProjectStore {
   }
 
   async getProject(projectId: string): Promise<PersistedProject | null> {
-    return this.readProject(this.pool, projectId);
+    return this.readProject(this.transactionClient ?? this.pool, projectId);
+  }
+
+  async findLinearImportProject(
+    projectId: string | undefined,
+    externalId: string,
+  ): Promise<PersistedProject | null> {
+    const db = this.transactionClient ?? this.pool;
+    const selector = projectId ? 'id = $1' : "external_source = 'linear' AND external_id = $1";
+    const {
+      rows: [row],
+    } = await db.query<ProjectRow>(
+      `${projectSelect} WHERE ${selector} ${this.lockImportMatches ? 'FOR NO KEY UPDATE' : ''}`,
+      [projectId ?? externalId],
+    );
+    return row ? readProject(row) : null;
   }
 
   private async readProject(
@@ -332,7 +413,7 @@ export class PostgresProjectStore implements ProjectStore {
   async listProjects(
     options: { configuredOnly?: boolean } = {},
   ): Promise<readonly PersistedProject[]> {
-    const result = await this.pool.query<ProjectRow>(
+    const result = await (this.transactionClient ?? this.pool).query<ProjectRow>(
       `${projectSelect} WHERE (NOT $1::boolean OR configured) ORDER BY sort_order, name, id`,
       [options.configuredOnly !== false],
     );
@@ -341,7 +422,7 @@ export class PostgresProjectStore implements ProjectStore {
 
   async createProject(input: CreateProjectInput): Promise<PersistedProject> {
     try {
-      return await inTransaction(this.pool, async (client) => {
+      const create = async (client: PoolClient) => {
         await client.query(
           `INSERT INTO projects (id, name, description, attention_labels, status, key_prefix, sort_order,
                                   external_source, external_id, external_url)
@@ -350,7 +431,10 @@ export class PostgresProjectStore implements ProjectStore {
         );
         await insertRepositories(client, input.id, input.repositories);
         return (await this.readProject(client, input.id))!;
-      });
+      };
+      return await (this.transactionClient
+        ? create(this.transactionClient)
+        : inTransaction(this.pool, create));
     } catch (error) {
       projectConflict(error);
     }
