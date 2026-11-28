@@ -6,6 +6,7 @@ import {
   apiFetch,
   buildApiUrl,
   buildTicketFiltersQuery,
+  commitLinearImport,
   createProject,
   createTicket,
   createTicketComment,
@@ -14,10 +15,14 @@ import {
   deleteTicket,
   deleteTicketComment,
   deleteTicketLink,
+  fetchLinearImportStatus,
+  fetchLinearProjects,
   fetchProjectTickets,
   fetchProjects,
   fetchTicketDetail,
   onUnauthorized,
+  previewLinearApiImport,
+  previewLinearCsvImport,
   resolveApiBaseUrl,
   updateProject,
   updateTicket,
@@ -345,5 +350,133 @@ describe('M2 project, ticket, comment, and link client helpers', () => {
     await deleteTicket(ticketId, { baseUrl: '/api', fetchImpl: fetchMock });
     expect(fetchMock.mock.calls[8]?.[0]).toBe(`/api/tickets/${ticketId}`);
     expect(fetchMock.mock.calls[8]?.[1]?.method).toBe('DELETE');
+  });
+});
+
+describe('M3 Linear import client helpers', () => {
+  it('calls status, projects, API preview, CSV preview, and commit routes without persisting keys', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/status')) {
+        return new Response(JSON.stringify({ hasServerApiKey: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/projects')) {
+        return new Response(
+          JSON.stringify({
+            hasServerApiKey: true,
+            projects: [
+              {
+                externalId: 'lin-proj-1',
+                name: 'Desert Yard',
+                slugId: 'desert-yard',
+                description: null,
+                state: 'started',
+                url: 'https://linear.app/team/project/desert-yard',
+                issueCount: 12,
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const status = await fetchLinearImportStatus({ baseUrl: '/api', fetchImpl: fetchMock });
+    expect(status).toEqual({ hasServerApiKey: true });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/imports/linear/status');
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBeUndefined();
+
+    await fetchLinearProjects({ apiKey: '   ' }, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/imports/linear/projects');
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST');
+    expect(fetchMock.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({}));
+
+    const projectsResult = await fetchLinearProjects(
+      { apiKey: '  lin_api_ephemeral_token  ' },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(projectsResult.projects).toHaveLength(1);
+    expect(fetchMock.mock.calls[2]?.[1]?.body).toBe(
+      JSON.stringify({ apiKey: 'lin_api_ephemeral_token' }),
+    );
+
+    await previewLinearApiImport(
+      {
+        linearProjectId: 'lin-proj-1',
+        apiKey: '  lin_api_ephemeral_token  ',
+        targetProjectName: 'Desert Yard',
+        targetProjectKeyPrefix: 'DYL',
+        statusMapping: {
+          'In Review': { targetStatus: 'review', markBlocked: false },
+        },
+      },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/imports/linear/preview');
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('POST');
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      linearProjectId: 'lin-proj-1',
+      apiKey: 'lin_api_ephemeral_token',
+      targetProjectName: 'Desert Yard',
+      targetProjectKeyPrefix: 'DYL',
+      statusMapping: {
+        'In Review': { targetStatus: 'review', markBlocked: false },
+      },
+    });
+
+    const csvText = 'ID,Title,Status\nDYL-1,Ship wizard,In Progress';
+    await previewLinearCsvImport(
+      {
+        csvText,
+        targetProjectId: 'sonoran-hub',
+      },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[4]?.[0]).toBe('/api/imports/linear/csv/preview');
+    expect(fetchMock.mock.calls[4]?.[1]?.method).toBe('POST');
+    expect(JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))).toEqual({
+      csvText,
+      targetProjectId: 'sonoran-hub',
+    });
+
+    await commitLinearImport(
+      {
+        source: 'linear_api',
+        linearProjectId: 'lin-proj-1',
+        apiKey: '   ',
+        targetProjectId: 'sonoran-hub',
+      },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[5]?.[0]).toBe('/api/imports/linear/commit');
+    expect(fetchMock.mock.calls[5]?.[1]?.method).toBe('POST');
+    expect(JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body))).toEqual({
+      source: 'linear_api',
+      linearProjectId: 'lin-proj-1',
+      targetProjectId: 'sonoran-hub',
+    });
+
+    await commitLinearImport(
+      {
+        source: 'linear_csv',
+        csvText,
+      },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[6]?.[0]).toBe('/api/imports/linear/commit');
+    expect(JSON.parse(String(fetchMock.mock.calls[6]?.[1]?.body))).toEqual({
+      source: 'linear_csv',
+      csvText,
+    });
   });
 });

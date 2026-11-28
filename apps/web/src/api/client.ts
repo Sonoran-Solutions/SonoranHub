@@ -7,6 +7,13 @@ import type {
   CreateTicketCommentInput,
   CreateTicketInput,
   CreateTicketLinkInput,
+  ImportCommitResponse,
+  ImportPreviewResponse,
+  LinearApiPreviewRequest,
+  LinearCommitRequest,
+  LinearCsvPreviewRequest,
+  LinearProjectsListRequest,
+  LinearProjectsListResponse,
   LoginInput,
   MachineActionInput,
   MachineActionRecord,
@@ -486,4 +493,77 @@ export function fetchAction(actionId: string, signal?: AbortSignal): Promise<Mac
 
 export function fetchCapacity(signal?: AbortSignal): Promise<CapacityCurrentResponse> {
   return apiFetch<CapacityCurrentResponse>('/api/capacity', { signal });
+}
+
+export interface LinearImportStatusResponse {
+  readonly hasServerApiKey: boolean;
+}
+
+function normalizeEphemeralApiKey(apiKey?: string): string | undefined {
+  const trimmed = apiKey?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function fetchLinearImportStatus(
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<LinearImportStatusResponse> {
+  return apiFetch<LinearImportStatusResponse>(
+    '/api/imports/linear/status',
+    normalizeRequestOverrides(options),
+  );
+}
+
+export function fetchLinearProjects(
+  input: LinearProjectsListRequest = {},
+  options?: ApiRequestOverrides,
+): Promise<LinearProjectsListResponse> {
+  const apiKey = normalizeEphemeralApiKey(input.apiKey);
+  const payload: LinearProjectsListRequest = apiKey ? { apiKey } : {};
+  return apiFetch<LinearProjectsListResponse>('/api/imports/linear/projects', {
+    ...options,
+    method: 'POST',
+    json: payload,
+  });
+}
+
+export function previewLinearApiImport(
+  input: LinearApiPreviewRequest,
+  options?: ApiRequestOverrides,
+): Promise<ImportPreviewResponse> {
+  const { apiKey: rawApiKey, ...rest } = input;
+  const apiKey = normalizeEphemeralApiKey(rawApiKey);
+  const payload: LinearApiPreviewRequest = apiKey ? { ...rest, apiKey } : rest;
+  return apiFetch<ImportPreviewResponse>('/api/imports/linear/preview', {
+    ...options,
+    method: 'POST',
+    json: payload,
+  });
+}
+
+export function previewLinearCsvImport(
+  input: LinearCsvPreviewRequest,
+  options?: ApiRequestOverrides,
+): Promise<ImportPreviewResponse> {
+  return apiFetch<ImportPreviewResponse>('/api/imports/linear/csv/preview', {
+    ...options,
+    method: 'POST',
+    json: input,
+  });
+}
+
+export function commitLinearImport(
+  input: LinearCommitRequest,
+  options?: ApiRequestOverrides,
+): Promise<ImportCommitResponse> {
+  let payload: LinearCommitRequest = input;
+  if (input.source === 'linear_api') {
+    const { apiKey: rawApiKey, ...rest } = input;
+    const apiKey = normalizeEphemeralApiKey(rawApiKey);
+    payload = apiKey ? { ...rest, apiKey } : rest;
+  }
+  return apiFetch<ImportCommitResponse>('/api/imports/linear/commit', {
+    ...options,
+    method: 'POST',
+    json: payload,
+  });
 }
