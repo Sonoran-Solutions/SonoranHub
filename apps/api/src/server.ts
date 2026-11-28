@@ -9,6 +9,8 @@ import { createCapacityRuntime } from './capacity.js';
 import { parseAllowedOrigins } from './cors.js';
 import { PostgresMachineStore } from './machines.js';
 import { PostgresMachineActionStore } from './actions.js';
+import { LinearImportStore } from './linearImportStore.js';
+import { InMemoryProjectStore } from './projectStore.js';
 import { createProjectsRuntime } from './projects.js';
 import { PostgresTicketStore } from './ticketStore.js';
 import { resolveWebDistDir } from './staticSpa.js';
@@ -48,11 +50,13 @@ const capacity = createCapacityRuntime({ environment: process.env, config, logge
 const machinePool = process.env.DATABASE_URL?.trim()
   ? new Pool({ connectionString: process.env.DATABASE_URL })
   : undefined;
+const projectBackend = machinePool ?? new InMemoryProjectStore();
 const projects = createProjectsRuntime({
   environment: process.env,
   config,
   logger,
   pool: machinePool,
+  store: projectBackend instanceof InMemoryProjectStore ? projectBackend : undefined,
   ticketStore: machinePool ? new PostgresTicketStore(machinePool) : undefined,
 });
 
@@ -91,6 +95,8 @@ const webhookCoordinator = new GitHubRefreshCoordinator({
 const app = buildApp(config, {
   capacityService: capacity.service,
   projectService: projects.service,
+  linearImportStore: new LinearImportStore(projectBackend),
+  linearApiKey: process.env.LINEAR_API_KEY,
   allowedOrigins: parseAllowedOrigins(process.env.WEB_ORIGIN),
   machineStore: machinePool ? new PostgresMachineStore(machinePool) : undefined,
   machineActionStore: machinePool ? new PostgresMachineActionStore(machinePool) : undefined,

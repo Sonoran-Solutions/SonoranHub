@@ -2,7 +2,7 @@ import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 
 export class ResourceError extends Error {
   constructor(
-    readonly statusCode: 400 | 404 | 409,
+    readonly statusCode: 400 | 404 | 409 | 502 | 503,
     readonly code: string,
     message: string,
   ) {
@@ -31,7 +31,7 @@ export function parseRequest<T>(
   return result.data;
 }
 
-function containsUnsupportedText(value: unknown): boolean {
+export function containsUnsupportedText(value: unknown): boolean {
   if (typeof value === 'string') {
     for (const character of value) {
       const code = character.codePointAt(0)!;
