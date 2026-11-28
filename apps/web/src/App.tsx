@@ -22,8 +22,20 @@ type AuthBootState =
     }
   | { readonly status: 'authenticated'; readonly session: AuthSessionResponse };
 
+interface RouteLocation {
+  readonly path: string;
+  readonly search: string;
+}
+
+function readWindowLocation(): RouteLocation {
+  return {
+    path: normalizePathname(window.location.pathname),
+    search: window.location.search,
+  };
+}
+
 export function App() {
-  const [path, setPath] = useState(() => normalizePathname(window.location.pathname));
+  const [route, setRoute] = useState<RouteLocation>(() => readWindowLocation());
   const [authState, setAuthState] = useState<AuthBootState>({ status: 'loading' });
 
   const bootstrapSession = useCallback(async (signal?: AbortSignal) => {
@@ -65,7 +77,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const handleNavigation = () => setPath(normalizePathname(window.location.pathname));
+    const handleNavigation = () => setRoute(readWindowLocation());
     window.addEventListener('popstate', handleNavigation);
     return () => window.removeEventListener('popstate', handleNavigation);
   }, []);
@@ -86,12 +98,21 @@ export function App() {
       return;
     }
     event.preventDefault();
-    const targetPath = normalizePathname(href);
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
+    const { path: targetPath, search: targetSearch } = splitHref(href);
+    const nextUrl = `${targetPath}${targetSearch}`;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.pushState({}, '', nextUrl);
     }
-    setPath(targetPath);
+    setRoute({ path: targetPath, search: targetSearch });
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
+  const clearRouteSearch = useCallback(() => {
+    const cleanPath = normalizePathname(window.location.pathname);
+    if (window.location.search) {
+      window.history.replaceState({}, '', cleanPath);
+    }
+    setRoute((prev) => (prev.search ? { ...prev, search: '' } : prev));
   }, []);
 
   const handleAuthenticated = useCallback((session: AuthSessionResponse) => {
@@ -140,18 +161,24 @@ export function App() {
   }
 
   return (
-    <AppShell currentPath={path} onNavigate={onNavigate} username={authState.session.username}>
-      {renderRoute(path, authState.session, onNavigate, handleSignedOut)}
+    <AppShell
+      currentPath={route.path}
+      onNavigate={onNavigate}
+      username={authState.session.username}
+    >
+      {renderRoute(route, authState.session, onNavigate, clearRouteSearch, handleSignedOut)}
     </AppShell>
   );
 }
 
 function renderRoute(
-  path: string,
+  route: RouteLocation,
   session: AuthSessionResponse,
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void,
+  clearRouteSearch: () => void,
   onSignedOut: () => void,
 ) {
+  const { path, search } = route;
   if (path === '/usage' || path === '/capacity') {
     return <CapacityPage />;
   }
@@ -159,7 +186,15 @@ function renderRoute(
     return <MachinesPage />;
   }
   if (path === '/projects') {
-    return <ProjectsPage onNavigate={onNavigate} />;
+    const params = new URLSearchParams(search);
+    const initialCreateOpen = params.get('new') === '1';
+    return (
+      <ProjectsPage
+        initialCreateOpen={initialCreateOpen}
+        onConsumedInitialCreate={clearRouteSearch}
+        onNavigate={onNavigate}
+      />
+    );
   }
   if (path.startsWith('/projects/')) {
     const rawId = path.slice('/projects/'.length);
@@ -169,7 +204,17 @@ function renderRoute(
     } catch {
       projectId = rawId;
     }
-    return <ProjectDetailPage onNavigate={onNavigate} projectId={projectId} />;
+    return (
+      <ProjectDetailPage
+        onNavigate={onNavigate}
+        onNavigateToProjects={() => {
+          window.history.pushState({}, '', '/projects');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }}
+        projectId={projectId}
+        username={session.username}
+      />
+    );
   }
   if (path === '/runs' || path.startsWith('/runs/')) {
     return <RunsPage onNavigate={onNavigate} />;
@@ -178,6 +223,17 @@ function renderRoute(
     return <SettingsPage onSignedOut={onSignedOut} session={session} />;
   }
   return <DashboardPage onNavigate={onNavigate} />;
+}
+
+function splitHref(href: string): RouteLocation {
+  const queryIndex = href.indexOf('?');
+  if (queryIndex === -1) {
+    return { path: normalizePathname(href), search: '' };
+  }
+  return {
+    path: normalizePathname(href.slice(0, queryIndex)),
+    search: href.slice(queryIndex),
+  };
 }
 
 function normalizePathname(pathname: string): string {

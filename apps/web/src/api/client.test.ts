@@ -5,8 +5,22 @@ import {
   DEFAULT_API_BASE_URL,
   apiFetch,
   buildApiUrl,
+  buildTicketFiltersQuery,
+  createProject,
+  createTicket,
+  createTicketComment,
+  createTicketLink,
+  deleteProject,
+  deleteTicket,
+  deleteTicketComment,
+  deleteTicketLink,
+  fetchProjectTickets,
+  fetchProjects,
+  fetchTicketDetail,
   onUnauthorized,
   resolveApiBaseUrl,
+  updateProject,
+  updateTicket,
 } from './client.js';
 
 describe('API client URL construction', () => {
@@ -194,5 +208,142 @@ describe('apiFetch credentials, headers, and 401 unauthorized handling', () => {
     } finally {
       unsubscribe();
     }
+  });
+});
+
+describe('M2 project, ticket, comment, and link client helpers', () => {
+  it('supports project list includeArchived query and CRUD endpoints', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    await fetchProjects({ baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/projects');
+
+    await fetchProjects({ includeArchived: true, baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/projects?includeArchived=true');
+
+    await createProject(
+      {
+        id: 'desert-idea',
+        name: 'Desert Idea',
+        status: 'idea',
+        sortOrder: 0,
+        attentionLabels: [],
+        repositories: [],
+      },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/projects');
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('POST');
+
+    await updateProject(
+      'desert-idea',
+      { status: 'planned' },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/projects/desert-idea');
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('PATCH');
+
+    await deleteProject('desert-idea', { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[4]?.[0]).toBe('/api/projects/desert-idea');
+    expect(fetchMock.mock.calls[4]?.[1]?.method).toBe('DELETE');
+  });
+
+  it('builds ticket filter queries and calls ticket, comment, and link endpoints', async () => {
+    expect(buildTicketFiltersQuery()).toBe('');
+    expect(buildTicketFiltersQuery({ q: '   ' })).toBe('');
+    expect(
+      buildTicketFiltersQuery({
+        status: 'in_progress',
+        blocked: true,
+        priority: 'urgent',
+        label: ' backend ',
+        q: ' auth ',
+      }),
+    ).toBe('?status=in_progress&blocked=true&priority=urgent&label=backend&q=auth');
+
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    await fetchProjectTickets(
+      'sonoran-hub',
+      { blocked: true, q: 'board' },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/projects/sonoran-hub/tickets?blocked=true&q=board',
+    );
+
+    await createTicket(
+      'sonoran-hub',
+      {
+        title: 'Build Kanban',
+        description: '',
+        status: 'ready',
+        blocked: false,
+        blockedReason: null,
+        priority: 'high',
+        labels: ['ui'],
+        sortOrder: 0,
+        parentTicketId: null,
+      },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/projects/sonoran-hub/tickets');
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST');
+
+    const ticketId = '11111111-1111-4111-8111-111111111111';
+    const targetId = '22222222-2222-4222-8222-222222222222';
+    const commentId = '33333333-3333-4333-8333-333333333333';
+    const linkId = '44444444-4444-4444-8444-444444444444';
+
+    await fetchTicketDetail(ticketId, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(`/api/tickets/${ticketId}`);
+
+    await updateTicket(ticketId, { status: 'done' }, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(`/api/tickets/${ticketId}`);
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('PATCH');
+
+    await createTicketComment(
+      ticketId,
+      { authorLabel: 'Owner', body: 'Looks good' },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[4]?.[0]).toBe(`/api/tickets/${ticketId}/comments`);
+    expect(fetchMock.mock.calls[4]?.[1]?.method).toBe('POST');
+
+    await deleteTicketComment(ticketId, commentId, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[5]?.[0]).toBe(`/api/tickets/${ticketId}/comments/${commentId}`);
+    expect(fetchMock.mock.calls[5]?.[1]?.method).toBe('DELETE');
+
+    await createTicketLink(
+      ticketId,
+      { targetTicketId: targetId, kind: 'blocks' },
+      { baseUrl: '/api', fetchImpl: fetchMock },
+    );
+    expect(fetchMock.mock.calls[6]?.[0]).toBe(`/api/tickets/${ticketId}/links`);
+    expect(fetchMock.mock.calls[6]?.[1]?.method).toBe('POST');
+
+    await deleteTicketLink(ticketId, linkId, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[7]?.[0]).toBe(`/api/tickets/${ticketId}/links/${linkId}`);
+    expect(fetchMock.mock.calls[7]?.[1]?.method).toBe('DELETE');
+
+    await deleteTicket(ticketId, { baseUrl: '/api', fetchImpl: fetchMock });
+    expect(fetchMock.mock.calls[8]?.[0]).toBe(`/api/tickets/${ticketId}`);
+    expect(fetchMock.mock.calls[8]?.[1]?.method).toBe('DELETE');
   });
 });
