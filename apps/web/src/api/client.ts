@@ -3,6 +3,10 @@ import type {
   AuthSessionResponse,
   CapacityCurrentResponse,
   ChangePasswordInput,
+  CreateProjectInput,
+  CreateTicketCommentInput,
+  CreateTicketInput,
+  CreateTicketLinkInput,
   LoginInput,
   MachineActionInput,
   MachineActionRecord,
@@ -10,6 +14,13 @@ import type {
   MachinesResponse,
   ProjectDetailResponse,
   ProjectsResponse,
+  TicketComment,
+  TicketDetailResponse,
+  TicketFilters,
+  TicketLinkSummary,
+  TicketsResponse,
+  UpdateProjectInput,
+  UpdateTicketInput,
 } from '@sonoran-hub/contracts';
 
 export const DEFAULT_API_BASE_URL = '/api';
@@ -238,17 +249,211 @@ export function changeOwnerPassword(input: ChangePasswordInput): Promise<ChangeP
   });
 }
 
-export function fetchProjects(signal?: AbortSignal): Promise<ProjectsResponse> {
-  return apiFetch<ProjectsResponse>('/api/projects', { signal });
+export type ApiRequestOverrides = Pick<ApiFetchOptions, 'baseUrl' | 'fetchImpl' | 'signal'>;
+
+function normalizeRequestOverrides(
+  options?: AbortSignal | ApiRequestOverrides,
+): ApiRequestOverrides {
+  if (!options) {
+    return {};
+  }
+  if (options instanceof AbortSignal) {
+    return { signal: options };
+  }
+  return options;
+}
+
+export interface FetchProjectsOptions extends ApiRequestOverrides {
+  readonly includeArchived?: boolean;
+}
+
+export function fetchProjects(
+  options?: AbortSignal | FetchProjectsOptions,
+): Promise<ProjectsResponse> {
+  const normalized: FetchProjectsOptions =
+    options instanceof AbortSignal ? { signal: options } : (options ?? {});
+  const { includeArchived, ...requestOptions } = normalized;
+  const query = includeArchived ? '?includeArchived=true' : '';
+  return apiFetch<ProjectsResponse>(`/api/projects${query}`, requestOptions);
+}
+
+export function createProject(
+  input: CreateProjectInput,
+  options?: ApiRequestOverrides,
+): Promise<ProjectDetailResponse> {
+  return apiFetch<ProjectDetailResponse>('/api/projects', {
+    ...options,
+    method: 'POST',
+    json: input,
+  });
 }
 
 export function fetchProjectDetail(
   projectId: string,
-  signal?: AbortSignal,
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<ProjectDetailResponse> {
+  return apiFetch<ProjectDetailResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    normalizeRequestOverrides(options),
+  );
+}
+
+export function updateProject(
+  projectId: string,
+  input: UpdateProjectInput,
+  options?: ApiRequestOverrides,
 ): Promise<ProjectDetailResponse> {
   return apiFetch<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}`, {
-    signal,
+    ...options,
+    method: 'PATCH',
+    json: input,
   });
+}
+
+export function deleteProject(projectId: string, options?: ApiRequestOverrides): Promise<void> {
+  return apiFetch<void>(`/api/projects/${encodeURIComponent(projectId)}`, {
+    ...options,
+    method: 'DELETE',
+  });
+}
+
+export function buildTicketFiltersQuery(filters?: TicketFilters): string {
+  if (!filters) {
+    return '';
+  }
+  const params = new URLSearchParams();
+  if (filters.status !== undefined) {
+    params.set('status', filters.status);
+  }
+  if (filters.blocked !== undefined) {
+    params.set('blocked', filters.blocked ? 'true' : 'false');
+  }
+  if (filters.priority !== undefined) {
+    params.set('priority', filters.priority);
+  }
+  const label = filters.label?.trim();
+  if (label) {
+    params.set('label', label);
+  }
+  const q = filters.q?.trim();
+  if (q) {
+    params.set('q', q);
+  }
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : '';
+}
+
+export function fetchProjectTickets(
+  projectId: string,
+  filters?: TicketFilters,
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<TicketsResponse> {
+  const query = buildTicketFiltersQuery(filters);
+  return apiFetch<TicketsResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/tickets${query}`,
+    normalizeRequestOverrides(options),
+  );
+}
+
+export function createTicket(
+  projectId: string,
+  input: CreateTicketInput,
+  options?: ApiRequestOverrides,
+): Promise<TicketDetailResponse> {
+  return apiFetch<TicketDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}/tickets`, {
+    ...options,
+    method: 'POST',
+    json: input,
+  });
+}
+
+export function fetchTicketDetail(
+  ticketId: string,
+  options?: AbortSignal | ApiRequestOverrides,
+): Promise<TicketDetailResponse> {
+  return apiFetch<TicketDetailResponse>(
+    `/api/tickets/${encodeURIComponent(ticketId)}`,
+    normalizeRequestOverrides(options),
+  );
+}
+
+export function updateTicket(
+  ticketId: string,
+  input: UpdateTicketInput,
+  options?: ApiRequestOverrides,
+): Promise<TicketDetailResponse> {
+  return apiFetch<TicketDetailResponse>(`/api/tickets/${encodeURIComponent(ticketId)}`, {
+    ...options,
+    method: 'PATCH',
+    json: input,
+  });
+}
+
+export function deleteTicket(ticketId: string, options?: ApiRequestOverrides): Promise<void> {
+  return apiFetch<void>(`/api/tickets/${encodeURIComponent(ticketId)}`, {
+    ...options,
+    method: 'DELETE',
+  });
+}
+
+export interface TicketCommentResponse {
+  readonly comment: TicketComment;
+}
+
+export function createTicketComment(
+  ticketId: string,
+  input: CreateTicketCommentInput,
+  options?: ApiRequestOverrides,
+): Promise<TicketCommentResponse> {
+  return apiFetch<TicketCommentResponse>(`/api/tickets/${encodeURIComponent(ticketId)}/comments`, {
+    ...options,
+    method: 'POST',
+    json: input,
+  });
+}
+
+export function deleteTicketComment(
+  ticketId: string,
+  commentId: string,
+  options?: ApiRequestOverrides,
+): Promise<void> {
+  return apiFetch<void>(
+    `/api/tickets/${encodeURIComponent(ticketId)}/comments/${encodeURIComponent(commentId)}`,
+    {
+      ...options,
+      method: 'DELETE',
+    },
+  );
+}
+
+export interface TicketLinkResponse {
+  readonly link: TicketLinkSummary;
+}
+
+export function createTicketLink(
+  ticketId: string,
+  input: CreateTicketLinkInput,
+  options?: ApiRequestOverrides,
+): Promise<TicketLinkResponse> {
+  return apiFetch<TicketLinkResponse>(`/api/tickets/${encodeURIComponent(ticketId)}/links`, {
+    ...options,
+    method: 'POST',
+    json: input,
+  });
+}
+
+export function deleteTicketLink(
+  ticketId: string,
+  linkId: string,
+  options?: ApiRequestOverrides,
+): Promise<void> {
+  return apiFetch<void>(
+    `/api/tickets/${encodeURIComponent(ticketId)}/links/${encodeURIComponent(linkId)}`,
+    {
+      ...options,
+      method: 'DELETE',
+    },
+  );
 }
 
 export function fetchMachines(signal?: AbortSignal): Promise<MachinesResponse> {

@@ -5,6 +5,7 @@ import {
   formatRelativeTime,
   type ProjectsState,
 } from '../projectsViewModel.js';
+import { projectStatusMeta, summarizePortfolio } from '../ticketsViewModel.js';
 import { CapacityStateView, useCapacity } from './CapacityPage.js';
 import {
   formatBytes,
@@ -18,7 +19,7 @@ import { useProjects } from './ProjectsPage.js';
 export function DashboardPage({ onNavigate }: { onNavigate: OnNavigate }) {
   const capacity = useCapacity();
   const machines = useMachines();
-  const projects = useProjects();
+  const { state: projects } = useProjects();
 
   return (
     <main className="content">
@@ -35,11 +36,16 @@ export function DashboardPage({ onNavigate }: { onNavigate: OnNavigate }) {
         <div className="section-heading">
           <div>
             <p className="eyebrow">Portfolio</p>
-            <h2 id="home-projects-title">Projects</h2>
+            <h2 id="home-projects-title">Projects &amp; Tickets</h2>
           </div>
-          <a className="text-link" href="/projects" onClick={onNavigate}>
-            Open full view →
-          </a>
+          <div className="dashboard-project-links">
+            <a className="button button-sm" href="/projects?new=1" onClick={onNavigate}>
+              + New Project
+            </a>
+            <a className="text-link" href="/projects" onClick={onNavigate}>
+              Open Board →
+            </a>
+          </div>
         </div>
         <HomeProjectSummary onNavigate={onNavigate} state={projects} />
       </section>
@@ -122,28 +128,56 @@ function HomeProjectSummary({
     return <div className="state-panel state-error">Project data is unavailable.</div>;
   }
   const projects = state.data?.projects ?? [];
+  const portfolio = summarizePortfolio(projects);
+
   if (projects.length === 0) {
-    return <div className="state-panel">No projects configured.</div>;
+    return (
+      <div className="state-panel">
+        <strong>No projects configured yet.</strong>
+        <span>Capture an early Idea or link an active repository on the Portfolio Board.</span>
+        <div>
+          <a className="button button-sm" href="/projects?new=1" onClick={onNavigate}>
+            + New Project
+          </a>
+        </div>
+      </div>
+    );
   }
 
-  const hasUnknownCi = projects.some((p) => p.attention.failingCi === null);
-  const failingCiTotal = hasUnknownCi
-    ? null
-    : projects.reduce((sum, p) => sum + (p.attention.failingCi ?? 0), 0);
+  const repoBackedProjects = projects.filter((p) => p.repositories.length > 0);
+  const hasUnknownCi =
+    repoBackedProjects.length > 0 && repoBackedProjects.some((p) => p.attention.failingCi === null);
+  const failingCiTotal =
+    repoBackedProjects.length === 0
+      ? 0
+      : hasUnknownCi
+        ? null
+        : repoBackedProjects.reduce((sum, p) => sum + (p.attention.failingCi ?? 0), 0);
 
-  const hasUnknownPr = projects.some((p) => p.attention.openPullRequests === null);
-  const openPrsTotal = hasUnknownPr
-    ? null
-    : projects.reduce((sum, p) => sum + (p.attention.openPullRequests ?? 0), 0);
+  const hasUnknownPr =
+    repoBackedProjects.length > 0 &&
+    repoBackedProjects.some((p) => p.attention.openPullRequests === null);
+  const openPrsTotal =
+    repoBackedProjects.length === 0
+      ? 0
+      : hasUnknownPr
+        ? null
+        : repoBackedProjects.reduce((sum, p) => sum + (p.attention.openPullRequests ?? 0), 0);
 
-  const hasUnknownIssues = projects.some((p) => p.attention.attentionIssues === null);
-  const attentionIssuesTotal = hasUnknownIssues
-    ? null
-    : projects.reduce((sum, p) => sum + (p.attention.attentionIssues ?? 0), 0);
-  const attentionIssuesHasMore = projects.some((p) => p.attention.attentionIssuesHasMore);
+  const hasUnknownIssues =
+    repoBackedProjects.length > 0 &&
+    repoBackedProjects.some((p) => p.attention.attentionIssues === null);
+  const attentionIssuesTotal =
+    repoBackedProjects.length === 0
+      ? 0
+      : hasUnknownIssues
+        ? null
+        : repoBackedProjects.reduce((sum, p) => sum + (p.attention.attentionIssues ?? 0), 0);
+  const attentionIssuesHasMore = repoBackedProjects.some((p) => p.attention.attentionIssuesHasMore);
 
-  const allFresh = projects.every((p) => p.freshness === 'fresh');
-  const anyStaleOrUnavailable = projects.some(
+  const allFresh =
+    repoBackedProjects.length > 0 && repoBackedProjects.every((p) => p.freshness === 'fresh');
+  const anyStaleOrUnavailable = repoBackedProjects.some(
     (p) => p.freshness === 'stale' || p.freshness === 'unavailable',
   );
 
@@ -154,41 +188,87 @@ function HomeProjectSummary({
           Showing the last successful project update. Refresh failed.
         </p>
       ) : null}
-      {!state.data?.sourceHealth.configured ? (
+      {repoBackedProjects.length > 0 && !state.data?.sourceHealth.configured ? (
         <p className="refresh-status">
           GitHub integration unconfigured. Displaying configured repositories in offline mode.
         </p>
       ) : null}
-      <div className="home-attention-card">
-        {allFresh && failingCiTotal === 0 && attentionIssuesTotal === 0 ? (
-          <div className="home-healthy-banner">All configured projects healthy</div>
-        ) : (
-          <div className="home-attention-metrics">
-            <span
-              className={`metric-pill ${(failingCiTotal ?? 0) > 0 ? 'metric-pill-danger' : ''}`}
-            >
-              <strong>{formatCount(failingCiTotal)}</strong> failing CI
-            </span>
-            <span className="metric-pill">
-              <strong>{formatCount(openPrsTotal)}</strong> open PRs
-            </span>
-            <span
-              className={`metric-pill ${(attentionIssuesTotal ?? 0) > 0 ? 'metric-pill-warning' : ''}`}
-            >
-              <strong>{formatCount(attentionIssuesTotal, attentionIssuesHasMore)}</strong> attention
-              issues
-            </span>
-            {anyStaleOrUnavailable ? (
-              <span className="metric-pill metric-pill-muted">
-                GitHub state is stale/unavailable
-              </span>
-            ) : null}
-          </div>
-        )}
+
+      <div className="portfolio-summary-strip">
+        <div className="portfolio-stat-tile">
+          <small className="muted">Ideas</small>
+          <strong>{portfolio.idea}</strong>
+        </div>
+        <div className="portfolio-stat-tile">
+          <small className="muted">Planned</small>
+          <strong>{portfolio.planned}</strong>
+        </div>
+        <div className="portfolio-stat-tile">
+          <small className="muted">Active</small>
+          <strong>{portfolio.active}</strong>
+        </div>
+        <div className="portfolio-stat-tile">
+          <small className="muted">Shipped</small>
+          <strong>{portfolio.shipped}</strong>
+        </div>
+        <div className="portfolio-stat-tile">
+          <small className="muted">Open Tickets</small>
+          <strong>{portfolio.openTickets}</strong>
+        </div>
+        <div className="portfolio-stat-tile">
+          <small className="muted">Blocked Tickets</small>
+          <strong className={portfolio.blockedTickets > 0 ? 'text-danger' : ''}>
+            {portfolio.blockedTickets}
+          </strong>
+        </div>
       </div>
+
+      {repoBackedProjects.length > 0 ? (
+        <div className="home-attention-card">
+          {allFresh &&
+          failingCiTotal === 0 &&
+          attentionIssuesTotal === 0 &&
+          portfolio.blockedTickets === 0 ? (
+            <div className="home-healthy-banner">
+              All configured projects healthy · 0 blocked tickets
+            </div>
+          ) : (
+            <div className="home-attention-metrics">
+              {portfolio.blockedTickets > 0 ? (
+                <span className="metric-pill metric-pill-danger">
+                  <strong>{portfolio.blockedTickets}</strong> blocked tickets
+                </span>
+              ) : null}
+              <span
+                className={`metric-pill ${(failingCiTotal ?? 0) > 0 ? 'metric-pill-danger' : ''}`}
+              >
+                <strong>{formatCount(failingCiTotal)}</strong> failing CI
+              </span>
+              <span className="metric-pill">
+                <strong>{formatCount(openPrsTotal)}</strong> open PRs
+              </span>
+              <span
+                className={`metric-pill ${(attentionIssuesTotal ?? 0) > 0 ? 'metric-pill-warning' : ''}`}
+              >
+                <strong>{formatCount(attentionIssuesTotal, attentionIssuesHasMore)}</strong>{' '}
+                attention issues
+              </span>
+              {anyStaleOrUnavailable ? (
+                <span className="metric-pill metric-pill-muted">
+                  GitHub state is stale/unavailable
+                </span>
+              ) : null}
+            </div>
+          )}
+        </div>
+      ) : null}
+
       <div className="home-project-list">
-        {projects.slice(0, 3).map((project) => {
+        {projects.slice(0, 4).map((project) => {
+          const statusMeta = projectStatusMeta(project.status);
+          const hasRepo = project.repositories.length > 0 && Boolean(project.primaryRepository);
           const ci = ciStateBadge(project.primaryRepository?.ciState ?? 'unknown');
+          const counts = project.ticketCounts;
           return (
             <div className="home-project-row" key={project.id}>
               <div>
@@ -201,15 +281,28 @@ function HomeProjectSummary({
                 </a>
                 <span className="muted">
                   {' · '}
-                  {project.primaryRepository?.owner}/{project.primaryRepository?.name}
+                  {hasRepo && project.primaryRepository
+                    ? `${project.primaryRepository.owner}/${project.primaryRepository.name}`
+                    : 'Idea / No repo linked'}
                 </span>
               </div>
               <div className="home-project-row-badges">
-                <span className={ci.className}>{ci.label}</span>
+                <span className={statusMeta.className}>{statusMeta.label}</span>
+                {counts.blocked > 0 ? (
+                  <span className="blocked-pill">{counts.blocked} blocked</span>
+                ) : null}
                 <span className="muted">
-                  {formatCount(project.attention.openPullRequests)} PRs · Updated{' '}
-                  {formatRelativeTime(project.lastFetchedAt)}
+                  {counts.done}/{counts.total} done
                 </span>
+                {hasRepo ? (
+                  <>
+                    <span className={ci.className}>{ci.label}</span>
+                    <span className="muted">
+                      {formatCount(project.attention.openPullRequests)} PRs · Updated{' '}
+                      {formatRelativeTime(project.lastFetchedAt)}
+                    </span>
+                  </>
+                ) : null}
               </div>
             </div>
           );
