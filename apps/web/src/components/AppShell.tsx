@@ -3,7 +3,7 @@ import type { MouseEvent, ReactNode } from 'react';
 export type OnNavigate = (event: MouseEvent<HTMLAnchorElement>) => void;
 
 interface NavItem {
-  readonly id: 'dashboard' | 'projects' | 'runs' | 'machines' | 'usage' | 'settings';
+  readonly id: 'dashboard' | 'projects' | 'import' | 'runs' | 'machines' | 'usage' | 'settings';
   readonly label: string;
   readonly href: string;
   readonly isActive: (path: string) => boolean;
@@ -21,6 +21,12 @@ const DESKTOP_NAV_ITEMS: readonly NavItem[] = [
     label: 'Projects',
     href: '/projects',
     isActive: (path) => path === '/projects' || path.startsWith('/projects/'),
+  },
+  {
+    id: 'import',
+    label: 'Import',
+    href: '/import',
+    isActive: (path) => path === '/import' || path.startsWith('/import/'),
   },
   {
     id: 'runs',
@@ -49,7 +55,7 @@ const DESKTOP_NAV_ITEMS: readonly NavItem[] = [
 ];
 
 const MOBILE_NAV_ITEMS: readonly NavItem[] = DESKTOP_NAV_ITEMS.filter(
-  (item) => item.id !== 'machines',
+  (item) => item.id !== 'machines' && item.id !== 'import',
 );
 
 export interface AppShellProps {
@@ -159,6 +165,24 @@ function NavIcon({ id }: { id: NavItem['id'] }) {
           viewBox="0 0 24 24"
         >
           <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z" />
+        </svg>
+      );
+    case 'import':
+      return (
+        <svg
+          aria-hidden="true"
+          className="nav-icon"
+          fill="none"
+          focusable="false"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth="1.9"
+          viewBox="0 0 24 24"
+        >
+          <path d="M12 3v11" />
+          <path d="m8 10 4 4 4-4" />
+          <path d="M4 16.5v1A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5v-1" />
         </svg>
       );
     case 'runs':

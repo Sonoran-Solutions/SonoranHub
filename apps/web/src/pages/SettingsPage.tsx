@@ -9,10 +9,12 @@ import {
   logoutSession,
 } from '../api/client.js';
 import { formatRelativeAge, formatTimestamp } from '../capacityViewModel.js';
+import type { OnNavigate } from '../components/AppShell.js';
 
 export interface SettingsPageProps {
   readonly session: AuthSessionResponse;
   readonly onSignedOut: () => void;
+  readonly onNavigate?: OnNavigate;
 }
 
 type SessionsLoadState =
@@ -20,7 +22,7 @@ type SessionsLoadState =
   | { readonly status: 'error'; readonly message: string }
   | { readonly status: 'success'; readonly sessions: readonly ActiveSessionSummary[] };
 
-export function SettingsPage({ session, onSignedOut }: SettingsPageProps) {
+export function SettingsPage({ session, onSignedOut, onNavigate }: SettingsPageProps) {
   const [sessionsState, setSessionsState] = useState<SessionsLoadState>({ status: 'loading' });
   const [signingOut, setSigningOut] = useState(false);
   const [signingOutAll, setSigningOutAll] = useState(false);
@@ -389,6 +391,27 @@ export function SettingsPage({ session, onSignedOut }: SettingsPageProps) {
               </button>
             </div>
           </form>
+        </section>
+
+        <section aria-labelledby="linear-import-settings-heading" className="settings-card">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Migration &amp; Onboarding</p>
+              <h3 id="linear-import-settings-heading">Linear Workspace Import</h3>
+            </div>
+          </div>
+
+          <p className="settings-copy">
+            Import projects, tickets, comments, and blocking dependencies from Linear via GraphQL
+            API or CSV export. One-time personal API keys stay strictly in browser memory and Linear
+            is never modified.
+          </p>
+
+          <div className="settings-actions">
+            <a className="button" href="/import" onClick={onNavigate}>
+              Open Linear Import Wizard →
+            </a>
+          </div>
         </section>
       </div>
     </main>

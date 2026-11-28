@@ -5,6 +5,7 @@ import { fetchAuthSession, onUnauthorized } from './api/client.js';
 import { AppShell } from './components/AppShell.js';
 import { CapacityPage } from './pages/CapacityPage.js';
 import { DashboardPage } from './pages/DashboardPage.js';
+import { ImportPage } from './pages/ImportPage.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { MachinesPage } from './pages/MachinesPage.js';
 import { ProjectDetailPage } from './pages/ProjectDetailPage.js';
@@ -216,11 +217,14 @@ function renderRoute(
       />
     );
   }
+  if (path === '/import' || path.startsWith('/import/')) {
+    return <ImportPage onNavigate={onNavigate} />;
+  }
   if (path === '/runs' || path.startsWith('/runs/')) {
     return <RunsPage onNavigate={onNavigate} />;
   }
   if (path === '/settings') {
-    return <SettingsPage onSignedOut={onSignedOut} session={session} />;
+    return <SettingsPage onNavigate={onNavigate} onSignedOut={onSignedOut} session={session} />;
   }
   return <DashboardPage onNavigate={onNavigate} />;
 }

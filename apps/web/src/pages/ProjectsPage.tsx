@@ -195,6 +195,9 @@ export function ProjectsPage({
           </p>
         </div>
         <div className="portfolio-header-actions">
+          <a className="button button-muted" href="/import" onClick={onNavigate}>
+            Import Linear
+          </a>
           <button
             className="button button-primary"
             onClick={() => openCreateModal('idea')}
