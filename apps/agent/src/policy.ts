@@ -40,13 +40,40 @@ export const servicePolicySchema = z
   })
   .strict();
 
-const policyCapabilitySchema = z.enum(['repo.read', 'service.restart.allowed']);
+const policyCapabilitySchema = z.enum(['repo.read', 'service.restart.allowed', 'runs.read']);
+
+export const runsPolicySchema = z
+  .object({
+    enabled: z.boolean(),
+    runlogDir: z
+      .string()
+      .min(1)
+      .max(1024)
+      .refine(isAbsolute, 'runlogDir must be absolute')
+      .optional(),
+    orchestratorRunsDir: z
+      .string()
+      .min(1)
+      .max(1024)
+      .refine(isAbsolute, 'orchestratorRunsDir must be absolute')
+      .optional(),
+    heavyLockPath: z
+      .string()
+      .min(1)
+      .max(1024)
+      .refine(isAbsolute, 'heavyLockPath must be absolute')
+      .optional(),
+    heavySlotsCount: z.number().int().min(0).max(64).optional(),
+    pollIntervalMs: z.number().int().min(2_000).max(60_000).optional(),
+  })
+  .strict();
 
 export const agentPolicySchema = z
   .object({
     repositories: z.array(repositoryPolicySchema).max(64),
     services: z.array(servicePolicySchema).max(64),
     capabilities: z.array(policyCapabilitySchema).max(8).optional(),
+    runs: runsPolicySchema.optional(),
   })
   .strict()
   .superRefine((policy, context) => {
@@ -78,6 +105,7 @@ export const agentPolicySchema = z
 export type AgentPolicy = z.infer<typeof agentPolicySchema>;
 export type RepositoryPolicy = z.infer<typeof repositoryPolicySchema>;
 export type ServicePolicy = z.infer<typeof servicePolicySchema>;
+export type RunsPolicy = z.infer<typeof runsPolicySchema>;
 
 export const DEFAULT_POLICY_PATH = join(homedir(), '.sonoran-agent', 'policy.json');
 
@@ -135,6 +163,9 @@ export function policyCapabilities(policy: AgentPolicy): MachineCapability[] {
   ) {
     derived.push('service.restart.allowed');
   }
+  if (policy.runs?.enabled === true) {
+    derived.push('runs.read');
+  }
   return [...new Set(derived)].sort();
 }
 
@@ -164,6 +195,18 @@ export function createPolicyRevision(
     services: [...policy.services]
       .map(({ id, label, manager, unit }) => ({ id, label, manager, unit }))
       .sort(byId),
+    ...(policy.runs
+      ? {
+          runs: {
+            enabled: policy.runs.enabled,
+            runlogDir: policy.runs.runlogDir ?? null,
+            orchestratorRunsDir: policy.runs.orchestratorRunsDir ?? null,
+            heavyLockPath: policy.runs.heavyLockPath ?? null,
+            heavySlotsCount: policy.runs.heavySlotsCount ?? null,
+            pollIntervalMs: policy.runs.pollIntervalMs ?? null,
+          },
+        }
+      : {}),
   };
   return `sha256:${createHash('sha256').update(JSON.stringify(normalized), 'utf8').digest('hex')}`;
 }

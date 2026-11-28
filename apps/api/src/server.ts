@@ -9,6 +9,12 @@ import { createCapacityRuntime } from './capacity.js';
 import { parseAllowedOrigins } from './cors.js';
 import { PostgresMachineStore } from './machines.js';
 import { PostgresMachineActionStore } from './actions.js';
+import {
+  InMemoryRunStore,
+  PostgresRunStore,
+  createRunRetentionManager,
+  parseRunRetentionDays,
+} from './runStore.js';
 import { LinearImportStore } from './linearImportStore.js';
 import { InMemoryProjectStore } from './projectStore.js';
 import { createProjectsRuntime } from './projects.js';
@@ -87,6 +93,13 @@ const webhookRetention = createWebhookRetentionManager({
   logger,
 });
 
+const runStore = machinePool ? new PostgresRunStore(machinePool) : new InMemoryRunStore();
+const runRetention = createRunRetentionManager({
+  store: runStore,
+  retentionDays: parseRunRetentionDays(process.env.SONORAN_RUNS_RETENTION_DAYS),
+  logger,
+});
+
 const webhookCoordinator = new GitHubRefreshCoordinator({
   refreshHandler: async (owner, repo) => projects.service.refreshRepository(owner, repo),
   logger,
@@ -100,6 +113,7 @@ const app = buildApp(config, {
   allowedOrigins: parseAllowedOrigins(process.env.WEB_ORIGIN),
   machineStore: machinePool ? new PostgresMachineStore(machinePool) : undefined,
   machineActionStore: machinePool ? new PostgresMachineActionStore(machinePool) : undefined,
+  runStore,
   agentToken: process.env.SONORAN_AGENT_TOKEN,
   webhookSecret: process.env.GITHUB_WEBHOOK_SECRET,
   webhookDeliveryStore,
@@ -109,6 +123,7 @@ const app = buildApp(config, {
 });
 
 app.addHook('onClose', async () => {
+  runRetention.stop();
   webhookRetention.stop();
   await webhookCoordinator.stop();
   projects.stop();
@@ -142,6 +157,7 @@ try {
   await app.listen({ host, port });
   await capacity.start();
   await webhookRetention.start();
+  await runRetention.start();
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
@@ -157,6 +173,7 @@ try {
   process.once('SIGTERM', () => void shutdown());
 } catch {
   logger.error('api.start_failed', { metadata: { error: 'API startup failed' } });
+  runRetention.stop();
   webhookRetention.stop();
   await webhookCoordinator.stop();
   projects.stop();

@@ -393,7 +393,7 @@ describe('MachineHub lifecycle events', () => {
         type: 'agent.hello_accepted',
         machineId: 'machine-x',
         machineName: 'Main PC',
-        protocolVersion: 2,
+        protocolVersion: AGENT_PROTOCOL_VERSION,
         agentVersion: '0.2.0',
         policyRevision: `sha256:${'b'.repeat(64)}`,
         capabilities: ['machine.read.telemetry'],

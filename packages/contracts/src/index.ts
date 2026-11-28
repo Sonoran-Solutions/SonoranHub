@@ -51,6 +51,7 @@ export {
   agentHelloAcceptedSchema,
   agentHelloSchema,
   agentProtocolErrorSchema,
+  agentRunsSnapshotSchema,
   agentServerMessageSchema,
   actionDenialReasonSchema,
   actionErrorCodeSchema,
@@ -88,6 +89,7 @@ export {
   type AgentHello,
   type AgentHelloAccepted,
   type AgentProtocolError,
+  type AgentRunsSnapshot,
   type AgentServerMessage,
   type MachineActionCatalog,
   type MachineActionInput,
@@ -186,3 +188,4 @@ export {
 
 export * from './tickets.js';
 export * from './imports.js';
+export * from './runs.js';

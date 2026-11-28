@@ -5,16 +5,20 @@ import { join } from 'node:path';
 
 import {
   AGENT_HEARTBEAT_INTERVAL_MS,
+  AGENT_MAX_MESSAGE_BYTES,
   AGENT_PROTOCOL_VERSION,
+  AGENT_RUNS_SNAPSHOT_MAX_ITEMS,
+  agentRunsSnapshotSchema,
   agentServerMessageSchema,
   machineArchitectureSchema,
   machinePlatformSchema,
   machineTelemetrySchema,
-  type AgentHeartbeat,
+  type AgentClientMessage,
   type AgentHello,
-  type AgentActionAccepted,
-  type AgentActionResult,
+  type AgentRunSnapshotItem,
+  type AgentRunsSnapshot,
   type MachineCapability,
+  type MachineHeavySlots,
   type MachineIdentity,
   type MachineTelemetry,
 } from '@sonoran-hub/contracts';
@@ -22,15 +26,24 @@ import WebSocket from 'ws';
 
 import { AgentActionExecutor, type ProcessRunner } from './actions.js';
 import {
+  collectOrchestratorJobs,
+  DEFAULT_HEAVY_SLOTS_COUNT,
+  probeHeavySlots,
+} from './heavySlotCollector.js';
+import {
   agentPolicySchema,
   createPolicyRevision as createLocalPolicyRevision,
   loadAgentPolicy,
   policyCapabilities,
   policyCatalog,
   type AgentPolicy,
+  type RunsPolicy,
 } from './policy.js';
+import { collectRunlogRuns } from './runsCollector.js';
 
 export const AGENT_VERSION = '0.3.0';
+export const DEFAULT_RUNS_POLL_INTERVAL_MS = 5_000;
+const RUNS_SNAPSHOT_BYTE_BUDGET = AGENT_MAX_MESSAGE_BYTES - 2048;
 const DEFAULT_HUB_URL = 'ws://127.0.0.1:3000/agent/ws';
 const DEFAULT_STATE_DIR = join(homedir(), '.sonoran-agent', 'state');
 
@@ -42,6 +55,11 @@ export interface AgentStartupStatus {
 
 export interface TelemetryCollectionOptions {
   readonly diskPaths?: readonly string[];
+}
+
+export interface RunsSnapshotCollectionResult {
+  readonly runs: readonly AgentRunSnapshotItem[];
+  readonly heavySlots?: MachineHeavySlots;
 }
 
 export interface AgentClientOptions {
@@ -60,6 +78,7 @@ export interface AgentClientOptions {
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
   readonly telemetry?: () => Promise<MachineTelemetry>;
+  readonly runsSnapshotCollector?: () => Promise<RunsSnapshotCollectionResult>;
   readonly WebSocketImpl?: typeof WebSocket;
   readonly onState?: (state: 'connecting' | 'connected' | 'disconnected') => void;
   readonly onError?: (error: Error) => void;
@@ -84,7 +103,109 @@ export function createPolicyRevision(
 }
 
 export { loadAgentPolicy } from './policy.js';
-export type { AgentPolicy, RepositoryPolicy, ServicePolicy } from './policy.js';
+export type { AgentPolicy, RepositoryPolicy, RunsPolicy, ServicePolicy } from './policy.js';
+
+function isActiveRunStatus(status: AgentRunSnapshotItem['status']): boolean {
+  return status === 'running' || status === 'queued';
+}
+
+export function mergeAndOrderRuns(runs: readonly AgentRunSnapshotItem[]): AgentRunSnapshotItem[] {
+  const byId = new Map<string, AgentRunSnapshotItem>();
+  for (const run of runs) {
+    const existing = byId.get(run.runId);
+    if (!existing) {
+      byId.set(run.runId, run);
+      continue;
+    }
+    const existingMs = Date.parse(existing.updatedAt);
+    const nextMs = Date.parse(run.updatedAt);
+    if (nextMs > existingMs) {
+      byId.set(run.runId, run);
+    } else if (
+      nextMs === existingMs &&
+      isActiveRunStatus(run.status) &&
+      !isActiveRunStatus(existing.status)
+    ) {
+      byId.set(run.runId, run);
+    }
+  }
+  return [...byId.values()]
+    .sort((left, right) => {
+      const leftActive = isActiveRunStatus(left.status) ? 0 : 1;
+      const rightActive = isActiveRunStatus(right.status) ? 0 : 1;
+      if (leftActive !== rightActive) return leftActive - rightActive;
+      const timeDiff = Date.parse(right.updatedAt) - Date.parse(left.updatedAt);
+      if (timeDiff !== 0) return timeDiff;
+      return left.runId.localeCompare(right.runId);
+    })
+    .slice(0, AGENT_RUNS_SNAPSHOT_MAX_ITEMS);
+}
+
+export function buildRunsSnapshotMessage(
+  runs: readonly AgentRunSnapshotItem[],
+  heavySlots?: MachineHeavySlots,
+  sentAt = new Date().toISOString(),
+): AgentRunsSnapshot {
+  const boundedRuns = mergeAndOrderRuns(runs);
+  while (boundedRuns.length > 0) {
+    const candidate: AgentRunsSnapshot = {
+      type: 'agent.runs.snapshot',
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      sentAt,
+      runs: boundedRuns,
+      ...(heavySlots ? { heavySlots } : {}),
+    };
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= RUNS_SNAPSHOT_BYTE_BUDGET) {
+      return agentRunsSnapshotSchema.parse(candidate);
+    }
+    boundedRuns.pop();
+  }
+  return agentRunsSnapshotSchema.parse({
+    type: 'agent.runs.snapshot',
+    protocolVersion: AGENT_PROTOCOL_VERSION,
+    sentAt,
+    runs: [],
+    ...(heavySlots ? { heavySlots } : {}),
+  });
+}
+
+function runsSnapshotDiffKey(snapshot: AgentRunsSnapshot): string {
+  return JSON.stringify({
+    runs: snapshot.runs,
+    heavySlots: snapshot.heavySlots
+      ? {
+          totalSlots: snapshot.heavySlots.totalSlots,
+          usedSlots: snapshot.heavySlots.usedSlots,
+          exclusiveActive: snapshot.heavySlots.exclusiveActive,
+          exclusiveWaiting: snapshot.heavySlots.exclusiveWaiting,
+        }
+      : null,
+  });
+}
+
+async function collectConfiguredRunsSnapshot(
+  runsPolicy: RunsPolicy,
+): Promise<RunsSnapshotCollectionResult> {
+  const runlogDir =
+    runsPolicy.runlogDir ??
+    (process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, 'orchestrator') : undefined);
+  const orchestratorRunsDir =
+    runsPolicy.orchestratorRunsDir ?? join(homedir(), '.local', 'state', 'orchestrator', 'runs');
+  const heavyLockPath =
+    runsPolicy.heavyLockPath ?? join(homedir(), '.local', 'state', 'orchestrator', 'heavy.lock');
+  const heavySlotsCount = runsPolicy.heavySlotsCount ?? DEFAULT_HEAVY_SLOTS_COUNT;
+
+  const [runlogRuns, orchestratorRuns, heavySlots] = await Promise.all([
+    collectRunlogRuns({ runlogDir }),
+    collectOrchestratorJobs({ orchestratorRunsDir }),
+    probeHeavySlots({ heavyLockPath, heavySlotsCount }),
+  ]);
+
+  return {
+    runs: [...runlogRuns, ...orchestratorRuns],
+    ...(heavySlots ? { heavySlots } : {}),
+  };
+}
 
 export function createStartupStatus(): AgentStartupStatus {
   return { status: 'started', service: 'sonoran-agent', version: AGENT_VERSION };
@@ -259,6 +380,7 @@ export class AgentClient {
   private socket: WebSocket | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
   private heartbeatTimer: NodeJS.Timeout | undefined;
+  private runsTimer: NodeJS.Timeout | undefined;
   private sequence = 0;
   private reconnectAttempt = 0;
   private generation = 0;
@@ -268,6 +390,8 @@ export class AgentClient {
   private handshakeAcceptedGeneration: number | undefined;
   private hello: AgentHello | undefined;
   private collecting = false;
+  private collectingRuns = false;
+  private lastRunsSnapshotKey: string | undefined;
   private actionExecutor: AgentActionExecutor | undefined;
   private localPolicy: AgentPolicy | undefined;
 
@@ -350,6 +474,8 @@ export class AgentClient {
     socket.on('close', () => {
       if (!this.isCurrentSocket(generation, socket)) return;
       this.clearHeartbeatTimer();
+      this.clearRunsTimer();
+      this.lastRunsSnapshotKey = undefined;
       this.socket = undefined;
       this.connecting = false;
       this.handshakeAcceptedGeneration = undefined;
@@ -364,6 +490,8 @@ export class AgentClient {
     this.generation += 1;
     this.clearReconnectTimer();
     this.clearHeartbeatTimer();
+    this.clearRunsTimer();
+    this.lastRunsSnapshotKey = undefined;
     const socket = this.socket;
     this.socket = undefined;
     socket?.close();
@@ -419,11 +547,19 @@ export class AgentClient {
     this.sequence = 0;
     this.options.onState?.('connected');
     this.clearHeartbeatTimer();
+    this.clearRunsTimer();
+    this.lastRunsSnapshotKey = undefined;
     const interval = validateHeartbeatIntervalMs(
       this.localHeartbeatIntervalMs ?? parsed.data.heartbeatIntervalMs,
     );
     void this.sendHeartbeat(generation);
     this.heartbeatTimer = setInterval(() => void this.sendHeartbeat(generation), interval);
+    if (this.hello?.capabilities.includes('runs.read')) {
+      const pollIntervalMs =
+        this.localPolicy?.runs?.pollIntervalMs ?? DEFAULT_RUNS_POLL_INTERVAL_MS;
+      void this.sendRunsSnapshot(generation);
+      this.runsTimer = setInterval(() => void this.sendRunsSnapshot(generation), pollIntervalMs);
+    }
   }
 
   private async sendHeartbeat(generation: number): Promise<void> {
@@ -457,10 +593,38 @@ export class AgentClient {
     }
   }
 
-  private send(
-    generation: number,
-    message: AgentHello | AgentHeartbeat | AgentActionAccepted | AgentActionResult,
-  ): void {
+  private async sendRunsSnapshot(generation: number): Promise<void> {
+    if (
+      !this.isCurrentGeneration(generation) ||
+      this.handshakeAcceptedGeneration !== generation ||
+      !this.socket ||
+      this.socket.readyState !== WebSocket.OPEN ||
+      this.collectingRuns ||
+      !this.localPolicy?.runs?.enabled
+    ) {
+      return;
+    }
+    this.collectingRuns = true;
+    try {
+      const collected = this.options.runsSnapshotCollector
+        ? await this.options.runsSnapshotCollector()
+        : await collectConfiguredRunsSnapshot(this.localPolicy.runs);
+      if (!this.isCurrentGeneration(generation)) return;
+      const snapshot = buildRunsSnapshotMessage(collected.runs, collected.heavySlots);
+      const diffKey = runsSnapshotDiffKey(snapshot);
+      if (diffKey === this.lastRunsSnapshotKey) return;
+      this.lastRunsSnapshotKey = diffKey;
+      this.send(generation, snapshot);
+    } catch (error) {
+      this.options.onError?.(
+        error instanceof Error ? error : new Error('Runs snapshot collection failed'),
+      );
+    } finally {
+      this.collectingRuns = false;
+    }
+  }
+
+  private send(generation: number, message: AgentClientMessage): void {
     if (this.isCurrentGeneration(generation) && this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(message));
     }
@@ -508,6 +672,11 @@ export class AgentClient {
   private clearHeartbeatTimer(): void {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = undefined;
+  }
+
+  private clearRunsTimer(): void {
+    if (this.runsTimer) clearInterval(this.runsTimer);
+    this.runsTimer = undefined;
   }
 }
 

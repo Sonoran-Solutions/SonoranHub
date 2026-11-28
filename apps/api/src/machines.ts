@@ -5,6 +5,8 @@ import {
   AGENT_HEARTBEAT_INTERVAL_MS,
   AGENT_MAX_MESSAGE_BYTES,
   AGENT_PROTOCOL_VERSION,
+  RUNS_LIST_DEFAULT_LIMIT,
+  RUNS_LIST_MAX_LIMIT,
   agentClientMessageSchema,
   agentHelloAcceptedSchema,
   agentProtocolErrorSchema,
@@ -12,19 +14,27 @@ import {
   machineActionInputSchema,
   machineActionRecordSchema,
   machineConnectionStatusSchema,
+  machineHeavySlotsSchema,
   machineSummarySchema,
   machinesResponseSchema,
-  type AgentClientMessage,
+  runsResponseSchema,
   type AgentActionResult,
+  type AgentClientMessage,
   type AgentProtocolError,
-  type MachineIdentity,
+  type AgentRunsSnapshot,
   type MachineActionCatalog,
   type MachineActionInput,
   type MachineActionRecord,
   type MachineActionStatus,
   type MachineConnectionStatus,
+  type MachineHeavySlots,
+  type MachineIdentity,
+  type MachineRunRecord,
   type MachineSummary,
   type MachineTelemetry,
+  type RunStaleReason,
+  type RunStatus,
+  type RunsResponse,
 } from '@sonoran-hub/contracts';
 import type { Pool } from 'pg';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -34,6 +44,14 @@ import {
   isValidMachineActionTransition,
   type MachineActionStore,
 } from './actions.js';
+import type { PersistedProject, ProjectStore } from './projectStore.js';
+import {
+  InMemoryRunStore,
+  type RunListFilter,
+  type RunStore,
+  type UpsertMachineRunInput,
+} from './runStore.js';
+import type { TicketStore } from './ticketStore.js';
 
 export interface PersistedMachine {
   readonly identity: MachineIdentity;
@@ -44,6 +62,7 @@ export interface PersistedMachine {
   readonly actionCatalog: MachineActionCatalog;
   readonly lastSeenAt: string;
   readonly telemetry: MachineTelemetry | null;
+  readonly heavySlots?: MachineHeavySlots | null;
 }
 
 export interface MachineStore {
@@ -74,8 +93,8 @@ export class PostgresMachineStore implements MachineStore {
   async upsert(machine: PersistedMachine): Promise<void> {
     await this.pool.query(
       `INSERT INTO machines
-        (id, name, platform, arch, protocol_version, agent_version, capabilities, policy_revision, action_catalog, last_seen_at, telemetry)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb, $10::timestamptz, $11::jsonb)
+        (id, name, platform, arch, protocol_version, agent_version, capabilities, policy_revision, action_catalog, last_seen_at, telemetry, heavy_slots)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb, $10::timestamptz, $11::jsonb, $12::jsonb)
        ON CONFLICT (id) DO UPDATE SET
          name = EXCLUDED.name,
          platform = EXCLUDED.platform,
@@ -87,6 +106,7 @@ export class PostgresMachineStore implements MachineStore {
          action_catalog = EXCLUDED.action_catalog,
          last_seen_at = EXCLUDED.last_seen_at,
          telemetry = EXCLUDED.telemetry,
+         heavy_slots = EXCLUDED.heavy_slots,
          updated_at = now()`,
       [
         machine.identity.id,
@@ -100,25 +120,14 @@ export class PostgresMachineStore implements MachineStore {
         JSON.stringify(machine.actionCatalog),
         machine.lastSeenAt,
         JSON.stringify(machine.telemetry),
+        machine.heavySlots ? JSON.stringify(machine.heavySlots) : null,
       ],
     );
   }
 
   async get(machineId: string): Promise<PersistedMachine | undefined> {
-    const result = await this.pool.query<{
-      id: string;
-      name: string;
-      platform: MachineIdentity['platform'];
-      arch: MachineIdentity['arch'];
-      protocol_version: number;
-      agent_version: string;
-      capabilities: PersistedMachine['capabilities'];
-      policy_revision: string;
-      action_catalog: MachineActionCatalog;
-      last_seen_at: Date | string;
-      telemetry: MachineTelemetry | null;
-    }>(
-      `SELECT id, name, platform, arch, protocol_version, agent_version, capabilities, policy_revision, action_catalog, last_seen_at, telemetry
+    const result = await this.pool.query<PersistedMachineRow>(
+      `SELECT id, name, platform, arch, protocol_version, agent_version, capabilities, policy_revision, action_catalog, last_seen_at, telemetry, heavy_slots
        FROM machines WHERE id = $1`,
       [machineId],
     );
@@ -127,20 +136,8 @@ export class PostgresMachineStore implements MachineStore {
   }
 
   async list(): Promise<readonly PersistedMachine[]> {
-    const result = await this.pool.query<{
-      id: string;
-      name: string;
-      platform: MachineIdentity['platform'];
-      arch: MachineIdentity['arch'];
-      protocol_version: number;
-      agent_version: string;
-      capabilities: PersistedMachine['capabilities'];
-      policy_revision: string;
-      action_catalog: MachineActionCatalog;
-      last_seen_at: Date | string;
-      telemetry: MachineTelemetry | null;
-    }>(
-      `SELECT id, name, platform, arch, protocol_version, agent_version, capabilities, policy_revision, action_catalog, last_seen_at, telemetry
+    const result = await this.pool.query<PersistedMachineRow>(
+      `SELECT id, name, platform, arch, protocol_version, agent_version, capabilities, policy_revision, action_catalog, last_seen_at, telemetry, heavy_slots
        FROM machines ORDER BY name ASC, id ASC`,
     );
     return result.rows.map(mapPersistedMachine);
@@ -159,6 +156,7 @@ interface PersistedMachineRow {
   action_catalog: MachineActionCatalog;
   last_seen_at: Date | string;
   telemetry: MachineTelemetry | null;
+  heavy_slots: MachineHeavySlots | null;
 }
 
 function mapPersistedMachine(row: PersistedMachineRow): PersistedMachine {
@@ -171,12 +169,16 @@ function mapPersistedMachine(row: PersistedMachineRow): PersistedMachine {
     actionCatalog: machineActionCatalogSchema.parse(row.action_catalog),
     lastSeenAt: new Date(row.last_seen_at).toISOString(),
     telemetry: row.telemetry,
+    ...(row.heavy_slots ? { heavySlots: machineHeavySlotsSchema.parse(row.heavy_slots) } : {}),
   };
 }
 
 export interface MachineHubOptions {
   readonly store?: MachineStore;
   readonly actionStore?: MachineActionStore;
+  readonly runStore?: RunStore;
+  readonly projectStore?: ProjectStore;
+  readonly ticketStore?: TicketStore;
   readonly agentToken?: string;
   readonly heartbeatIntervalMs?: number;
   readonly staleAfterMs?: number;
@@ -201,7 +203,8 @@ export type MachineAuditEventType =
   | 'agent.action_succeeded'
   | 'agent.action_failed'
   | 'agent.action_timed_out'
-  | 'agent.action_interrupted';
+  | 'agent.action_interrupted'
+  | 'agent.runs_snapshot_received';
 
 export interface MachineAuditEvent {
   readonly type: MachineAuditEventType;
@@ -258,7 +261,10 @@ interface ConnectionState {
 export class MachineHub {
   readonly store: MachineStore;
   readonly actionStore: MachineActionStore;
+  readonly runStore: RunStore;
   readonly heartbeatIntervalMs: number;
+  private readonly projectStore?: ProjectStore;
+  private readonly ticketStore?: TicketStore;
   private readonly agentToken?: string;
   private readonly staleAfterMs: number;
   private readonly helloTimeoutMs: number;
@@ -279,6 +285,9 @@ export class MachineHub {
   constructor(options: MachineHubOptions = {}) {
     this.store = options.store ?? new InMemoryMachineStore();
     this.actionStore = options.actionStore ?? new InMemoryMachineActionStore();
+    this.runStore = options.runStore ?? new InMemoryRunStore();
+    this.projectStore = options.projectStore;
+    this.ticketStore = options.ticketStore;
     this.agentToken = options.agentToken;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? AGENT_HEARTBEAT_INTERVAL_MS;
     this.staleAfterMs = options.staleAfterMs ?? this.heartbeatIntervalMs * 2;
@@ -416,6 +425,120 @@ export class MachineHub {
     return machinesResponseSchema.parse(response);
   }
 
+  getMachineStatus(machineId: string): MachineConnectionStatus {
+    return this.statusFor(machineId);
+  }
+
+  async listRuns(filter: RunListFilter = {}): Promise<RunsResponse> {
+    const machineRecords = await this.store.list();
+    const machineInfo = new Map<
+      string,
+      {
+        readonly id: string;
+        readonly name: string;
+        readonly status: MachineConnectionStatus;
+        readonly lastSeenAt: string;
+        readonly heavySlots: MachineHeavySlots | null;
+      }
+    >();
+    for (const record of machineRecords) {
+      const status = this.statusFor(record.identity.id);
+      machineInfo.set(record.identity.id, {
+        id: record.identity.id,
+        name: record.identity.name,
+        status,
+        lastSeenAt: record.lastSeenAt,
+        heavySlots: record.heavySlots ?? null,
+      });
+    }
+
+    const needsPostProjectionStatusFilter =
+      filter.status === 'stale' || filter.status === 'running' || filter.status === 'queued';
+    const requestedLimit =
+      filter.limit === undefined
+        ? RUNS_LIST_DEFAULT_LIMIT
+        : Math.min(RUNS_LIST_MAX_LIMIT, Math.max(1, Math.trunc(filter.limit)));
+
+    const persistedRuns = await this.runStore.listRuns({
+      ...(filter.machineId !== undefined ? { machineId: filter.machineId } : {}),
+      ...(filter.projectId !== undefined ? { projectId: filter.projectId } : {}),
+      ...(filter.ticketId !== undefined ? { ticketId: filter.ticketId } : {}),
+      ...(filter.runner !== undefined ? { runner: filter.runner } : {}),
+      ...(needsPostProjectionStatusFilter
+        ? { limit: RUNS_LIST_MAX_LIMIT }
+        : {
+            ...(filter.status !== undefined ? { status: filter.status } : {}),
+            limit: requestedLimit,
+          }),
+    });
+
+    let projectedRuns: MachineRunRecord[] = persistedRuns.map((run) => {
+      const machine = machineInfo.get(run.machineId);
+      const machineStatus: MachineConnectionStatus = machine?.status ?? 'OFFLINE';
+      const machineName = machine?.name ?? run.machineId;
+      let status: RunStatus = run.status;
+      let staleReason: RunStaleReason | null = null;
+
+      if (
+        (run.status === 'running' || run.status === 'queued') &&
+        (machineStatus === 'OFFLINE' || machineStatus === 'STALE')
+      ) {
+        status = 'stale';
+        staleReason = machineStatus === 'OFFLINE' ? 'machine_offline' : 'machine_stale';
+      } else if (run.status === 'stale') {
+        staleReason =
+          machineStatus === 'OFFLINE'
+            ? 'machine_offline'
+            : machineStatus === 'STALE'
+              ? 'machine_stale'
+              : null;
+      }
+
+      return {
+        id: run.id,
+        runId: run.runId,
+        machineId: run.machineId,
+        machineName,
+        machineStatus,
+        runner: run.runner,
+        kind: run.kind,
+        label: run.label,
+        projectId: run.projectId,
+        ...(run.projectHint !== undefined ? { projectHint: run.projectHint } : {}),
+        ticketId: run.ticketId,
+        ...(run.ticketKey !== undefined ? { ticketKey: run.ticketKey } : {}),
+        ...(run.prUrl !== undefined ? { prUrl: run.prUrl } : {}),
+        ...(run.model !== undefined ? { model: run.model } : {}),
+        slotMode: run.slotMode,
+        status,
+        staleReason,
+        ...(run.startedAt !== undefined ? { startedAt: run.startedAt } : {}),
+        updatedAt: run.updatedAt,
+        ...(run.endedAt !== undefined ? { endedAt: run.endedAt } : {}),
+        ...(run.durationMs !== undefined ? { durationMs: run.durationMs } : {}),
+        ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
+        ...(run.exitReason !== undefined ? { exitReason: run.exitReason } : {}),
+        ...(run.parentRunId !== undefined ? { parentRunId: run.parentRunId } : {}),
+      };
+    });
+
+    if (needsPostProjectionStatusFilter && filter.status !== undefined) {
+      projectedRuns = projectedRuns
+        .filter((run) => run.status === filter.status)
+        .slice(0, requestedLimit);
+    }
+
+    const machines = [...machineInfo.values()].filter(
+      (machine) => filter.machineId === undefined || machine.id === filter.machineId,
+    );
+
+    return runsResponseSchema.parse({
+      generatedAt: new Date(this.now()).toISOString(),
+      runs: projectedRuns,
+      machines,
+    });
+  }
+
   async close(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
@@ -514,6 +637,7 @@ export class MachineHub {
         policyRevision: message.policyRevision,
         lastSeenAt: existing?.lastSeenAt ?? new Date(this.now()).toISOString(),
         telemetry: existing?.telemetry ?? null,
+        ...(existing?.heavySlots !== undefined ? { heavySlots: existing.heavySlots } : {}),
       };
       try {
         await this.store.upsert(persisted);
@@ -581,6 +705,10 @@ export class MachineHub {
     }
     if (message.type === 'agent.action.result') {
       await this.handleActionResult(socket, state, message);
+      return;
+    }
+    if (message.type === 'agent.runs.snapshot') {
+      await this.handleRunsSnapshot(socket, state, message);
       return;
     }
     if (message.sequence <= state.session.lastSequence) {
@@ -666,6 +794,123 @@ export class MachineHub {
     } catch {
       this.reject(socket, 'invalid_action_transition', 'Action result is not valid');
     }
+  }
+
+  private async handleRunsSnapshot(
+    socket: WebSocket,
+    state: ConnectionState,
+    message: AgentRunsSnapshot,
+  ): Promise<void> {
+    if (!state.machineId || !state.session) {
+      this.reject(socket, 'hello_required', 'Agent hello is required before runs snapshot');
+      return;
+    }
+    if (!state.capabilities?.includes('runs.read')) {
+      this.reject(socket, 'capability_not_granted', 'Agent did not advertise runs.read capability');
+      return;
+    }
+
+    const machineId = state.machineId;
+    if (message.heavySlots !== undefined) {
+      try {
+        const current = await this.store.get(machineId);
+        if (!current) {
+          this.reject(socket, 'invalid_identity', 'Machine identity was not registered');
+          return;
+        }
+        await this.store.upsert({
+          ...current,
+          heavySlots: message.heavySlots,
+        });
+      } catch {
+        this.reject(socket, 'invalid_telemetry', 'Heavy slot state could not be persisted');
+        return;
+      }
+    }
+
+    // Read-only resolution of projectHint -> projectId and ticketKey -> ticketId.
+    // INVARIANT: Runs snapshots NEVER mutate tickets or projects.
+    let cachedProjects: readonly PersistedProject[] | undefined;
+    const projectIdByHint = new Map<string, string | null>();
+    const ticketByKey = new Map<string, { id: string; projectId: string } | null>();
+
+    const resolveProjectHint = async (hint: string): Promise<string | null> => {
+      if (!this.projectStore) return null;
+      const existing = projectIdByHint.get(hint);
+      if (existing !== undefined) return existing;
+      try {
+        cachedProjects ??= await this.projectStore.listProjects({ configuredOnly: false });
+        const resolved = resolveProjectIdFromList(hint, cachedProjects);
+        projectIdByHint.set(hint, resolved);
+        return resolved;
+      } catch {
+        projectIdByHint.set(hint, null);
+        return null;
+      }
+    };
+
+    const resolveTicketKey = async (
+      ticketKey: string,
+    ): Promise<{ id: string; projectId: string } | null> => {
+      if (!this.ticketStore?.findTicketByKey) return null;
+      const existing = ticketByKey.get(ticketKey);
+      if (existing !== undefined) return existing;
+      try {
+        const found = await this.ticketStore.findTicketByKey(ticketKey);
+        const resolved = found ? { id: found.id, projectId: found.projectId } : null;
+        ticketByKey.set(ticketKey, resolved);
+        return resolved;
+      } catch {
+        ticketByKey.set(ticketKey, null);
+        return null;
+      }
+    };
+
+    const resolvedRuns: UpsertMachineRunInput[] = [];
+    for (const item of message.runs) {
+      let projectId = item.projectHint ? await resolveProjectHint(item.projectHint) : null;
+      const ticket = item.ticketKey ? await resolveTicketKey(item.ticketKey) : null;
+      if (projectId === null && ticket) {
+        projectId = ticket.projectId;
+      }
+      resolvedRuns.push({
+        runId: item.runId,
+        runner: item.runner,
+        kind: item.kind,
+        label: item.label,
+        projectId,
+        ...(item.projectHint !== undefined ? { projectHint: item.projectHint } : {}),
+        ticketId: ticket?.id ?? null,
+        ...(item.ticketKey !== undefined ? { ticketKey: item.ticketKey } : {}),
+        ...(item.prUrl !== undefined ? { prUrl: item.prUrl } : {}),
+        ...(item.model !== undefined ? { model: item.model } : {}),
+        slotMode: item.slotMode,
+        status: item.status,
+        ...(item.startedAt !== undefined ? { startedAt: item.startedAt } : {}),
+        updatedAt: item.updatedAt,
+        ...(item.endedAt !== undefined ? { endedAt: item.endedAt } : {}),
+        ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+        ...(item.exitCode !== undefined ? { exitCode: item.exitCode } : {}),
+        ...(item.exitReason !== undefined ? { exitReason: item.exitReason } : {}),
+        ...(item.parentRunId !== undefined ? { parentRunId: item.parentRunId } : {}),
+      });
+    }
+
+    if (state.terminal || this.shuttingDown) return;
+    try {
+      await this.runStore.upsertMachineRuns(machineId, resolvedRuns, {
+        nowIso: new Date(this.now()).toISOString(),
+      });
+    } catch {
+      this.reject(socket, 'invalid_telemetry', 'Runs snapshot could not be persisted');
+      return;
+    }
+
+    if (state.terminal || this.shuttingDown) return;
+    this.emitEvent({
+      type: 'agent.runs_snapshot_received',
+      ...this.sessionMetadata(state.session),
+    });
   }
 
   private async transitionAction(
@@ -996,6 +1241,42 @@ function actionEventType(
     PENDING: 'agent.action_requested',
   };
   return eventTypes[status];
+}
+
+function normalizeProjectSlug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function resolveProjectIdFromList(
+  projectHint: string,
+  projects: readonly PersistedProject[],
+): string | null {
+  const lower = projectHint.trim().toLowerCase();
+  if (!lower) return null;
+
+  const byId = projects.find((project) => project.id.toLowerCase() === lower);
+  if (byId) return byId.id;
+
+  const byRepo = projects.filter((project) =>
+    project.repositories.some((repo) => repo.name.toLowerCase() === lower),
+  );
+  if (byRepo.length === 1) return byRepo[0]!.id;
+
+  const byName = projects.filter((project) => project.name.toLowerCase() === lower);
+  if (byName.length === 1) return byName[0]!.id;
+
+  const normalizedHint = normalizeProjectSlug(lower);
+  if (normalizedHint) {
+    const bySlug = projects.filter(
+      (project) =>
+        normalizeProjectSlug(project.id) === normalizedHint ||
+        normalizeProjectSlug(project.name) === normalizedHint ||
+        project.repositories.some((repo) => normalizeProjectSlug(repo.name) === normalizedHint),
+    );
+    if (bySlug.length === 1) return bySlug[0]!.id;
+  }
+
+  return null;
 }
 
 function timingSafeStringEqual(left: string, right: string): boolean {

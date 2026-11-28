@@ -58,7 +58,7 @@ export interface ProjectServiceOptions {
 
 export class ProjectService {
   readonly ticketStore?: TicketStore;
-  private readonly store: ProjectStore;
+  readonly store: ProjectStore;
   private readonly adapter: GitHubAdapter;
   private readonly projectConfig: ProjectsConfigFile;
   private readonly refreshIntervalMs: number;

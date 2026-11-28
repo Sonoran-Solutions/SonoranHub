@@ -105,4 +105,47 @@ describe('Agent local action policy', () => {
       createPolicyRevision({ ...validPolicy, capabilities: ['repo.read'] }),
     );
   });
+
+  it('validates runs policy config, advertises runs.read, and never exposes paths in catalog', () => {
+    const withRuns: AgentPolicy = {
+      ...validPolicy,
+      runs: {
+        enabled: true,
+        runlogDir: '/run/user/1000/orchestrator',
+        orchestratorRunsDir: '/tmp/orchestrator/runs',
+        heavyLockPath: '/tmp/orchestrator/heavy.lock',
+        heavySlotsCount: 4,
+        pollIntervalMs: 5_000,
+      },
+    };
+    const parsed = agentPolicySchema.parse(withRuns);
+    expect(policyCapabilities(parsed)).toContain('runs.read');
+    expect(JSON.stringify(policyCatalog(parsed))).not.toContain('orchestrator');
+    expect(createPolicyRevision(parsed)).not.toBe(createPolicyRevision(validPolicy));
+
+    const disabledRuns = agentPolicySchema.parse({
+      ...validPolicy,
+      runs: { enabled: false },
+    });
+    expect(policyCapabilities(disabledRuns)).not.toContain('runs.read');
+
+    expect(
+      agentPolicySchema.safeParse({
+        ...validPolicy,
+        runs: { enabled: true, runlogDir: 'relative/path' },
+      }).success,
+    ).toBe(false);
+    expect(
+      agentPolicySchema.safeParse({
+        ...validPolicy,
+        runs: { enabled: true, pollIntervalMs: 1_000 },
+      }).success,
+    ).toBe(false);
+    expect(
+      agentPolicySchema.safeParse({
+        ...validPolicy,
+        runs: { enabled: true, pollIntervalMs: 60_001 },
+      }).success,
+    ).toBe(false);
+  });
 });

@@ -10,17 +10,21 @@ import {
 
 describe('Agent protocol contracts', () => {
   it('accepts the versioned hello shape and rejects unknown fields', () => {
+    expect(AGENT_PROTOCOL_VERSION).toBe(3);
     const hello = {
       type: 'agent.hello',
       protocolVersion: AGENT_PROTOCOL_VERSION,
-      agentVersion: '0.2.0',
+      agentVersion: '0.3.0',
       machine: { id: 'main-pc', name: 'Main PC', platform: 'linux', arch: 'x64' },
-      capabilities: ['machine.read.telemetry'],
+      capabilities: ['machine.read.telemetry', 'runs.read'],
       policyRevision: `sha256:${'a'.repeat(64)}`,
       actionCatalog: { repositories: [], services: [] },
     };
 
     expect(agentClientMessageSchema.parse(hello)).toEqual(hello);
+    expect(agentClientMessageSchema.safeParse({ ...hello, protocolVersion: 2 }).success).toBe(
+      false,
+    );
     expect(agentClientMessageSchema.safeParse({ ...hello, unexpected: true }).success).toBe(false);
     expect(
       agentClientMessageSchema.safeParse({ ...hello, policyRevision: 'local-readonly-v1' }).success,

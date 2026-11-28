@@ -1,7 +1,13 @@
 import { z } from 'zod';
 
+import {
+  AGENT_RUNS_SNAPSHOT_MAX_ITEMS,
+  agentRunSnapshotItemSchema,
+  machineHeavySlotsSchema,
+} from './runs.js';
+
 /** Increment only when the wire message contract changes incompatibly. */
-export const AGENT_PROTOCOL_VERSION = 2 as const;
+export const AGENT_PROTOCOL_VERSION = 3 as const;
 
 const boundedString = (max: number) => z.string().min(1).max(max);
 const machineIdSchema = boundedString(128).regex(
@@ -206,6 +212,7 @@ export const agentProtocolErrorSchema = z
       'non_monotonic_sequence',
       'unknown_action',
       'invalid_action_transition',
+      'capability_not_granted',
     ]),
     message: boundedString(300),
   })
@@ -357,11 +364,23 @@ export const agentActionResultSchema = z
   });
 export type AgentActionResult = z.infer<typeof agentActionResultSchema>;
 
+export const agentRunsSnapshotSchema = z
+  .object({
+    type: z.literal('agent.runs.snapshot'),
+    protocolVersion: z.literal(AGENT_PROTOCOL_VERSION),
+    sentAt: timestampSchema,
+    runs: z.array(agentRunSnapshotItemSchema).max(AGENT_RUNS_SNAPSHOT_MAX_ITEMS),
+    heavySlots: machineHeavySlotsSchema.optional(),
+  })
+  .strict();
+export type AgentRunsSnapshot = z.infer<typeof agentRunsSnapshotSchema>;
+
 export const agentClientMessageSchema = z.discriminatedUnion('type', [
   agentHelloSchema,
   agentHeartbeatSchema,
   agentActionAcceptedSchema,
   agentActionResultSchema,
+  agentRunsSnapshotSchema,
 ]);
 
 export const agentServerMessageSchema = z.discriminatedUnion('type', [
@@ -449,6 +468,7 @@ export const machineSummarySchema = z
     status: machineConnectionStatusSchema,
     lastSeenAt: timestampSchema,
     telemetry: machineTelemetrySchema.nullable(),
+    heavySlots: machineHeavySlotsSchema.nullable().optional(),
   })
   .strict();
 

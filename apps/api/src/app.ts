@@ -21,7 +21,11 @@ import {
   machineActionResponseSchema,
   machineActionsResponseSchema,
   machinesResponseSchema,
+  projectIdSchema,
+  runsQuerySchema,
+  runsResponseSchema,
   serviceHealthSchema,
+  ticketIdSchema,
   type CapacitySnapshot,
 } from '@sonoran-hub/contracts';
 
@@ -49,8 +53,10 @@ import {
   type MachineStore,
 } from './machines.js';
 import { type MachineActionStore } from './actions.js';
+import type { ProjectStore } from './projectStore.js';
 import { registerProjectRoutes, type ProjectService } from './projects.js';
 import { sendResourceError } from './resourceErrors.js';
+import type { RunStore } from './runStore.js';
 import type { TicketStore } from './ticketStore.js';
 import { registerTicketRoutes } from './tickets.js';
 import { createStaticSpaHandler, isReservedBackendPath } from './staticSpa.js';
@@ -73,6 +79,7 @@ interface ApiRouteConfig {
 export interface BuildAppOptions {
   readonly capacityService?: CapacityService;
   readonly projectService?: ProjectService;
+  readonly projectStore?: ProjectStore;
   readonly ticketStore?: TicketStore;
   readonly linearImportStore?: LinearImportStore;
   readonly linearApiClient?: LinearApiClient;
@@ -80,6 +87,7 @@ export interface BuildAppOptions {
   readonly allowedOrigins?: readonly string[];
   readonly machineStore?: MachineStore;
   readonly machineActionStore?: MachineActionStore;
+  readonly runStore?: RunStore;
   readonly agentToken?: string;
   readonly machineHub?: MachineHub;
   readonly machineEventSink?: MachineEventSink;
@@ -121,11 +129,17 @@ export function buildApp(
     ? createStaticSpaHandler(options.webDistDir)
     : undefined;
 
+  const resolvedProjectStore = options.projectStore ?? options.projectService?.store;
+  const resolvedTicketStore = options.ticketStore ?? options.projectService?.ticketStore;
+
   const machineHub =
     options.machineHub ??
     new MachineHub({
       store: options.machineStore,
       actionStore: options.machineActionStore,
+      runStore: options.runStore,
+      projectStore: resolvedProjectStore,
+      ticketStore: resolvedTicketStore,
       agentToken: options.agentToken,
       eventSink: options.machineEventSink ?? {
         emit: (event) => app.log.info({ event: event.type, ...event }, event.type),
@@ -486,6 +500,79 @@ export function buildApp(
     }
     return machineActionResponseSchema.parse(action);
   });
+
+  app.get('/api/runs', async (request, reply) => {
+    const parsed = runsQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      reply.code(400);
+      return { error: { code: 'invalid_query', message: 'Runs query is invalid' } };
+    }
+    try {
+      return runsResponseSchema.parse(await machineHub.listRuns(parsed.data));
+    } catch {
+      reply.code(503);
+      return { error: { code: 'runs_unavailable', message: 'Run data is unavailable' } };
+    }
+  });
+
+  app.get<{ Params: { projectId: string } }>(
+    '/api/projects/:projectId/runs',
+    async (request, reply) => {
+      const parsedProjectId = projectIdSchema.safeParse(request.params.projectId);
+      if (!parsedProjectId.success) {
+        reply.code(400);
+        return { error: { code: 'invalid_id', message: 'Project ID is invalid' } };
+      }
+      const parsedQuery = runsQuerySchema.safeParse(request.query);
+      if (!parsedQuery.success) {
+        reply.code(400);
+        return { error: { code: 'invalid_query', message: 'Runs query is invalid' } };
+      }
+      try {
+        if (
+          resolvedProjectStore &&
+          !(await resolvedProjectStore.getProject(parsedProjectId.data))
+        ) {
+          reply.code(404);
+          return { error: { code: 'project_not_found', message: 'Project was not found' } };
+        }
+        return runsResponseSchema.parse(
+          await machineHub.listRuns({ ...parsedQuery.data, projectId: parsedProjectId.data }),
+        );
+      } catch {
+        reply.code(503);
+        return { error: { code: 'runs_unavailable', message: 'Run data is unavailable' } };
+      }
+    },
+  );
+
+  app.get<{ Params: { ticketId: string } }>(
+    '/api/tickets/:ticketId/runs',
+    async (request, reply) => {
+      const parsedTicketId = ticketIdSchema.safeParse(request.params.ticketId);
+      if (!parsedTicketId.success) {
+        reply.code(400);
+        return { error: { code: 'invalid_id', message: 'Ticket ID is invalid' } };
+      }
+      const parsedQuery = runsQuerySchema.safeParse(request.query);
+      if (!parsedQuery.success) {
+        reply.code(400);
+        return { error: { code: 'invalid_query', message: 'Runs query is invalid' } };
+      }
+      try {
+        if (resolvedTicketStore && !(await resolvedTicketStore.getTicket(parsedTicketId.data))) {
+          reply.code(404);
+          return { error: { code: 'ticket_not_found', message: 'Ticket was not found' } };
+        }
+        return runsResponseSchema.parse(
+          await machineHub.listRuns({ ...parsedQuery.data, ticketId: parsedTicketId.data }),
+        );
+      } catch {
+        reply.code(503);
+        return { error: { code: 'runs_unavailable', message: 'Run data is unavailable' } };
+      }
+    },
+  );
 
   app.get('/api/capacity', async (_request, reply) => {
     const service = options.capacityService;

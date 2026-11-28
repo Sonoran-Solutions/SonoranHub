@@ -23,6 +23,9 @@ import { ResourceError } from './resourceErrors.js';
 export interface TicketStore {
   listTickets(projectId: string, filters?: TicketFilters): Promise<TicketSummary[] | null>;
   getTicket(ticketId: string): Promise<TicketDetail | null>;
+  findTicketByKey?(
+    ticketKey: string,
+  ): Promise<Pick<TicketSummary, 'id' | 'projectId' | 'ticketKey'> | null>;
   createTicket(projectId: string, input: CreateTicketInput): Promise<TicketSummary | null>;
   updateTicket(ticketId: string, input: UpdateTicketInput): Promise<TicketDetail | null>;
   deleteTicket(ticketId: string): Promise<boolean>;
@@ -214,6 +217,22 @@ export class InMemoryTicketStore implements TicketStore {
         .filter((link) => this.hasEndpoint(link, ticketId))
         .sort(byCreationOrder),
     };
+  }
+
+  async findTicketByKey(
+    ticketKey: string,
+  ): Promise<Pick<TicketSummary, 'id' | 'projectId' | 'ticketKey'> | null> {
+    for (const ticket of this.tickets.values()) {
+      if (ticket.ticketKey === ticketKey) {
+        return { id: ticket.id, projectId: ticket.projectId, ticketKey: ticket.ticketKey };
+      }
+    }
+    for (const ticket of this.tickets.values()) {
+      if (ticket.externalKey === ticketKey) {
+        return { id: ticket.id, projectId: ticket.projectId, ticketKey: ticket.ticketKey };
+      }
+    }
+    return null;
   }
 
   async createTicket(
@@ -611,6 +630,21 @@ export class PostgresTicketStore implements TicketStore {
       },
       'REPEATABLE READ READ ONLY',
     );
+  }
+
+  async findTicketByKey(
+    ticketKey: string,
+  ): Promise<Pick<TicketSummary, 'id' | 'projectId' | 'ticketKey'> | null> {
+    const result = await this.pool.query<{ id: string; project_id: string; ticket_key: string }>(
+      `SELECT id, project_id, ticket_key
+       FROM tickets
+       WHERE ticket_key = $1 OR external_key = $1
+       ORDER BY (ticket_key = $1) DESC
+       LIMIT 1`,
+      [ticketKey],
+    );
+    const row = result.rows[0];
+    return row ? { id: row.id, projectId: row.project_id, ticketKey: row.ticket_key } : null;
   }
 
   private async readDetail(client: PoolClient, ticket: TicketRow): Promise<TicketDetail> {

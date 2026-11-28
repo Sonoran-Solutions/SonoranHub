@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
-import { agentActionRequestSchema, type AgentActionRequest } from '@sonoran-hub/contracts';
+import {
+  AGENT_PROTOCOL_VERSION,
+  agentActionRequestSchema,
+  type AgentActionRequest,
+} from '@sonoran-hub/contracts';
 import { describe, expect, it } from 'vitest';
 
 import { AgentActionExecutor, type ProcessResult, type ProcessRunner } from './actions.js';
@@ -17,7 +21,7 @@ function request(
 ): AgentActionRequest {
   return agentActionRequestSchema.parse({
     type: 'agent.action.request',
-    protocolVersion: 2,
+    protocolVersion: AGENT_PROTOCOL_VERSION,
     actionId: randomUUID(),
     policyRevision: createPolicyRevision(policy),
     deadlineAt: new Date(Date.now() + 10_000).toISOString(),

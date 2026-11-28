@@ -3,11 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 
+import {
+  AGENT_MAX_MESSAGE_BYTES,
+  AGENT_PROTOCOL_VERSION,
+  type AgentRunSnapshotItem,
+} from '@sonoran-hub/contracts';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AgentClient,
+  buildRunsSnapshotMessage,
   calculateCpuPercent,
   createPolicyRevision,
   loadOrCreateMachineId,
@@ -72,7 +78,7 @@ const websocketImpl = FakeWebSocket as unknown as typeof WebSocket;
 function acceptedMessage(interval = 1_000) {
   return {
     type: 'agent.hello.accepted',
-    protocolVersion: 2,
+    protocolVersion: AGENT_PROTOCOL_VERSION,
     serverTime: '2026-09-15T12:00:00.000Z',
     heartbeatIntervalMs: interval,
   };
@@ -274,12 +280,137 @@ describe('Agent connection lifecycle', () => {
     protocolErrorSocket.open();
     protocolErrorSocket.message({
       type: 'agent.protocol.error',
-      protocolVersion: 2,
+      protocolVersion: AGENT_PROTOCOL_VERSION,
       code: 'hello_required',
       message: 'hello required',
     });
     expect(protocolErrorSocket.closeCalls).toEqual([{ code: 1002, reason: 'invalid_protocol' }]);
     protocolErrorAgent.stop();
+  });
+
+  it('sends runs snapshots on acceptance, deduplicates unchanged polls, and resends on reconnect', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    const runA: AgentRunSnapshotItem = {
+      runId: 'run-a',
+      runner: 'codex',
+      kind: 'agent_run',
+      label: 'Run A',
+      slotMode: 'shared',
+      status: 'running',
+      updatedAt: '2026-11-28T16:00:00.000Z',
+    };
+    const currentRuns: AgentRunSnapshotItem[] = [runA];
+    let usedSlots = 1;
+
+    const agent = client({
+      policy: {
+        repositories: [],
+        services: [],
+        runs: { enabled: true, pollIntervalMs: 5_000 },
+      },
+      runsSnapshotCollector: async () => ({
+        runs: currentRuns,
+        heavySlots: {
+          totalSlots: 3,
+          usedSlots,
+          exclusiveActive: false,
+          exclusiveWaiting: false,
+          capturedAt: new Date().toISOString(),
+        },
+      }),
+    });
+
+    await agent.connect();
+    const first = FakeWebSocket.instances[0]!;
+    first.open();
+    const helloMsg = JSON.parse(first.sent[0]!);
+    expect(helloMsg.capabilities).toContain('runs.read');
+
+    first.message(acceptedMessage(10_000));
+    await flush();
+
+    const firstSnapshots = first.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((msg) => msg.type === 'agent.runs.snapshot');
+    expect(firstSnapshots).toHaveLength(1);
+    expect(firstSnapshots[0].runs).toEqual([runA]);
+    expect(firstSnapshots[0].heavySlots.usedSlots).toBe(1);
+
+    // Unchanged snapshot on next interval should not re-send.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(
+      first.sent.map((raw) => JSON.parse(raw)).filter((msg) => msg.type === 'agent.runs.snapshot'),
+    ).toHaveLength(1);
+
+    // Changing heavySlots triggers a new snapshot send.
+    usedSlots = 2;
+    await vi.advanceTimersByTimeAsync(5_000);
+    const updatedSnapshots = first.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((msg) => msg.type === 'agent.runs.snapshot');
+    expect(updatedSnapshots).toHaveLength(2);
+    expect(updatedSnapshots[1].heavySlots.usedSlots).toBe(2);
+
+    // Reconnect resends even though runs/slots did not change further.
+    first.remoteClose();
+    await vi.advanceTimersByTimeAsync(100);
+    const second = FakeWebSocket.instances[1]!;
+    second.open();
+    second.message(acceptedMessage(10_000));
+    await flush();
+    const reconnectSnapshots = second.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((msg) => msg.type === 'agent.runs.snapshot');
+    expect(reconnectSnapshots).toHaveLength(1);
+    expect(reconnectSnapshots[0].runs).toEqual([runA]);
+
+    agent.stop();
+  });
+
+  it('deduplicates runs by runId and trims oversized snapshots below the protocol byte budget', () => {
+    const duplicateOlder: AgentRunSnapshotItem = {
+      runId: 'dup-1',
+      runner: 'codex',
+      kind: 'agent_run',
+      label: 'Older',
+      slotMode: 'none',
+      status: 'running',
+      updatedAt: '2026-11-28T16:00:00.000Z',
+    };
+    const duplicateNewer: AgentRunSnapshotItem = {
+      ...duplicateOlder,
+      label: 'Newer',
+      status: 'succeeded',
+      updatedAt: '2026-11-28T16:01:00.000Z',
+    };
+    const deduped = buildRunsSnapshotMessage([duplicateOlder, duplicateNewer]);
+    expect(deduped.runs).toHaveLength(1);
+    expect(deduped.runs[0]?.label).toBe('Newer');
+
+    const bigRuns: AgentRunSnapshotItem[] = Array.from({ length: 120 }, (_, index) => ({
+      runId: `big-run-${String(index).padStart(3, '0')}-${'r'.repeat(120)}`,
+      runner: 'claude',
+      kind: 'orchestrator_job',
+      label: `Task ${index} ${'x'.repeat(180)}`,
+      projectHint: 'SonoranHub',
+      model: 'claude-opus-4-6-very-long-model-identifier',
+      slotMode: 'shared',
+      status: index === 0 ? 'running' : 'succeeded',
+      startedAt: '2026-11-28T15:00:00.000Z',
+      updatedAt: new Date(Date.parse('2026-11-28T16:00:00.000Z') + index * 1000).toISOString(),
+      endedAt: '2026-11-28T16:00:00.000Z',
+      exitReason: 'e'.repeat(180),
+      parentRunId: `parent-${'p'.repeat(120)}`,
+    }));
+
+    const message = buildRunsSnapshotMessage(bigRuns);
+    expect(message.runs.length).toBeLessThanOrEqual(100);
+    expect(message.runs[0]?.status).toBe('running');
+    expect(Buffer.byteLength(JSON.stringify(message), 'utf8')).toBeLessThanOrEqual(
+      AGENT_MAX_MESSAGE_BYTES - 2048,
+    );
   });
 });
 
