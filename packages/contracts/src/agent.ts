@@ -9,7 +9,12 @@ import {
 /** Increment only when the wire message contract changes incompatibly. */
 export const AGENT_PROTOCOL_VERSION = 3 as const;
 
-const boundedString = (max: number) => z.string().min(1).max(max);
+const boundedString = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((value) => !value.includes('\u0000'), 'must not contain NUL bytes');
 const machineIdSchema = boundedString(128).regex(
   /^[A-Za-z0-9][A-Za-z0-9._:-]*$/,
   'machine ID contains unsupported characters',
@@ -370,6 +375,7 @@ export const agentRunsSnapshotSchema = z
     protocolVersion: z.literal(AGENT_PROTOCOL_VERSION),
     sentAt: timestampSchema,
     runs: z.array(agentRunSnapshotItemSchema).max(AGENT_RUNS_SNAPSHOT_MAX_ITEMS),
+    complete: z.boolean().default(true),
     heavySlots: machineHeavySlotsSchema.optional(),
   })
   .strict();

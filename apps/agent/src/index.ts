@@ -26,7 +26,7 @@ import WebSocket from 'ws';
 
 import { AgentActionExecutor, type ProcessRunner } from './actions.js';
 import {
-  collectOrchestratorJobs,
+  collectOrchestratorJobsResult,
   DEFAULT_HEAVY_SLOTS_COUNT,
   probeHeavySlots,
 } from './heavySlotCollector.js';
@@ -39,7 +39,7 @@ import {
   type AgentPolicy,
   type RunsPolicy,
 } from './policy.js';
-import { collectRunlogRuns } from './runsCollector.js';
+import { collectRunlogRunsResult } from './runsCollector.js';
 
 export const AGENT_VERSION = '0.3.0';
 export const DEFAULT_RUNS_POLL_INTERVAL_MS = 5_000;
@@ -60,6 +60,7 @@ export interface TelemetryCollectionOptions {
 export interface RunsSnapshotCollectionResult {
   readonly runs: readonly AgentRunSnapshotItem[];
   readonly heavySlots?: MachineHeavySlots;
+  readonly complete?: boolean;
 }
 
 export interface AgentClientOptions {
@@ -109,7 +110,7 @@ function isActiveRunStatus(status: AgentRunSnapshotItem['status']): boolean {
   return status === 'running' || status === 'queued';
 }
 
-export function mergeAndOrderRuns(runs: readonly AgentRunSnapshotItem[]): AgentRunSnapshotItem[] {
+function deduplicateAndSortRuns(runs: readonly AgentRunSnapshotItem[]): AgentRunSnapshotItem[] {
   const byId = new Map<string, AgentRunSnapshotItem>();
   for (const run of runs) {
     const existing = byId.get(run.runId);
@@ -129,30 +130,36 @@ export function mergeAndOrderRuns(runs: readonly AgentRunSnapshotItem[]): AgentR
       byId.set(run.runId, run);
     }
   }
-  return [...byId.values()]
-    .sort((left, right) => {
-      const leftActive = isActiveRunStatus(left.status) ? 0 : 1;
-      const rightActive = isActiveRunStatus(right.status) ? 0 : 1;
-      if (leftActive !== rightActive) return leftActive - rightActive;
-      const timeDiff = Date.parse(right.updatedAt) - Date.parse(left.updatedAt);
-      if (timeDiff !== 0) return timeDiff;
-      return left.runId.localeCompare(right.runId);
-    })
-    .slice(0, AGENT_RUNS_SNAPSHOT_MAX_ITEMS);
+  return [...byId.values()].sort((left, right) => {
+    const leftActive = isActiveRunStatus(left.status) ? 0 : 1;
+    const rightActive = isActiveRunStatus(right.status) ? 0 : 1;
+    if (leftActive !== rightActive) return leftActive - rightActive;
+    const timeDiff = Date.parse(right.updatedAt) - Date.parse(left.updatedAt);
+    if (timeDiff !== 0) return timeDiff;
+    return left.runId.localeCompare(right.runId);
+  });
+}
+
+export function mergeAndOrderRuns(runs: readonly AgentRunSnapshotItem[]): AgentRunSnapshotItem[] {
+  return deduplicateAndSortRuns(runs).slice(0, AGENT_RUNS_SNAPSHOT_MAX_ITEMS);
 }
 
 export function buildRunsSnapshotMessage(
   runs: readonly AgentRunSnapshotItem[],
   heavySlots?: MachineHeavySlots,
   sentAt = new Date().toISOString(),
+  complete = true,
 ): AgentRunsSnapshot {
-  const boundedRuns = mergeAndOrderRuns(runs);
+  const dedupedRuns = deduplicateAndSortRuns(runs);
+  const boundedRuns = dedupedRuns.slice(0, AGENT_RUNS_SNAPSHOT_MAX_ITEMS);
   while (boundedRuns.length > 0) {
+    const isComplete = complete && boundedRuns.length === dedupedRuns.length;
     const candidate: AgentRunsSnapshot = {
       type: 'agent.runs.snapshot',
       protocolVersion: AGENT_PROTOCOL_VERSION,
       sentAt,
       runs: boundedRuns,
+      complete: isComplete,
       ...(heavySlots ? { heavySlots } : {}),
     };
     if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= RUNS_SNAPSHOT_BYTE_BUDGET) {
@@ -165,12 +172,14 @@ export function buildRunsSnapshotMessage(
     protocolVersion: AGENT_PROTOCOL_VERSION,
     sentAt,
     runs: [],
+    complete: complete && dedupedRuns.length === 0,
     ...(heavySlots ? { heavySlots } : {}),
   });
 }
 
 function runsSnapshotDiffKey(snapshot: AgentRunsSnapshot): string {
   return JSON.stringify({
+    complete: snapshot.complete,
     runs: snapshot.runs,
     heavySlots: snapshot.heavySlots
       ? {
@@ -183,7 +192,7 @@ function runsSnapshotDiffKey(snapshot: AgentRunsSnapshot): string {
   });
 }
 
-async function collectConfiguredRunsSnapshot(
+export async function collectConfiguredRunsSnapshot(
   runsPolicy: RunsPolicy,
 ): Promise<RunsSnapshotCollectionResult> {
   const runlogDir =
@@ -195,14 +204,15 @@ async function collectConfiguredRunsSnapshot(
     runsPolicy.heavyLockPath ?? join(homedir(), '.local', 'state', 'orchestrator', 'heavy.lock');
   const heavySlotsCount = runsPolicy.heavySlotsCount ?? DEFAULT_HEAVY_SLOTS_COUNT;
 
-  const [runlogRuns, orchestratorRuns, heavySlots] = await Promise.all([
-    collectRunlogRuns({ runlogDir }),
-    collectOrchestratorJobs({ orchestratorRunsDir }),
+  const [runlogResult, orchestratorResult, heavySlots] = await Promise.all([
+    collectRunlogRunsResult({ runlogDir }),
+    collectOrchestratorJobsResult({ orchestratorRunsDir }),
     probeHeavySlots({ heavyLockPath, heavySlotsCount }),
   ]);
 
   return {
-    runs: [...runlogRuns, ...orchestratorRuns],
+    runs: [...runlogResult.runs, ...orchestratorResult.runs],
+    complete: runlogResult.complete && orchestratorResult.complete,
     ...(heavySlots ? { heavySlots } : {}),
   };
 }
@@ -610,7 +620,12 @@ export class AgentClient {
         ? await this.options.runsSnapshotCollector()
         : await collectConfiguredRunsSnapshot(this.localPolicy.runs);
       if (!this.isCurrentGeneration(generation)) return;
-      const snapshot = buildRunsSnapshotMessage(collected.runs, collected.heavySlots);
+      const snapshot = buildRunsSnapshotMessage(
+        collected.runs,
+        collected.heavySlots,
+        undefined,
+        collected.complete ?? true,
+      );
       const diffKey = runsSnapshotDiffKey(snapshot);
       if (diffKey === this.lastRunsSnapshotKey) return;
       this.lastRunsSnapshotKey = diffKey;

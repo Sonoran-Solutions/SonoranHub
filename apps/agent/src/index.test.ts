@@ -388,6 +388,15 @@ describe('Agent connection lifecycle', () => {
     const deduped = buildRunsSnapshotMessage([duplicateOlder, duplicateNewer]);
     expect(deduped.runs).toHaveLength(1);
     expect(deduped.runs[0]?.label).toBe('Newer');
+    expect(deduped.complete).toBe(true);
+
+    const incompletePassed = buildRunsSnapshotMessage(
+      [duplicateNewer],
+      undefined,
+      undefined,
+      false,
+    );
+    expect(incompletePassed.complete).toBe(false);
 
     const bigRuns: AgentRunSnapshotItem[] = Array.from({ length: 120 }, (_, index) => ({
       runId: `big-run-${String(index).padStart(3, '0')}-${'r'.repeat(120)}`,
@@ -408,6 +417,7 @@ describe('Agent connection lifecycle', () => {
     const message = buildRunsSnapshotMessage(bigRuns);
     expect(message.runs.length).toBeLessThanOrEqual(100);
     expect(message.runs[0]?.status).toBe('running');
+    expect(message.complete).toBe(false);
     expect(Buffer.byteLength(JSON.stringify(message), 'utf8')).toBeLessThanOrEqual(
       AGENT_MAX_MESSAGE_BYTES - 2048,
     );

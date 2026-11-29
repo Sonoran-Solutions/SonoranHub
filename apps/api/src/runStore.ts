@@ -54,12 +54,14 @@ export interface RunListFilter {
   readonly projectId?: string;
   readonly ticketId?: string;
   readonly status?: RunStatus;
+  readonly statuses?: readonly RunStatus[];
   readonly runner?: string;
   readonly limit?: number;
 }
 
 export interface UpsertMachineRunsOptions {
   readonly nowIso?: string;
+  readonly complete?: boolean;
 }
 
 export interface RunStore {
@@ -73,12 +75,21 @@ export interface RunStore {
 }
 
 export function buildMachineRunRecordId(machineId: string, runId: string): string {
-  return `${machineId}:${runId}`;
+  return `${encodeURIComponent(machineId)}:${encodeURIComponent(runId)}`;
 }
 
 export function extractRunIdFromRecordId(machineId: string, recordId: string): string {
-  const prefix = `${machineId}:`;
-  return recordId.startsWith(prefix) ? recordId.slice(prefix.length) : recordId;
+  const encodedPrefix = `${encodeURIComponent(machineId)}:`;
+  if (recordId.startsWith(encodedPrefix)) {
+    const encodedRunId = recordId.slice(encodedPrefix.length);
+    try {
+      return decodeURIComponent(encodedRunId);
+    } catch {
+      return encodedRunId;
+    }
+  }
+  const legacyPrefix = `${machineId}:`;
+  return recordId.startsWith(legacyPrefix) ? recordId.slice(legacyPrefix.length) : recordId;
 }
 
 function normalizeLimit(limit: number | undefined): number | undefined {
@@ -96,6 +107,7 @@ export class InMemoryRunStore implements RunStore {
     options: UpsertMachineRunsOptions = {},
   ): Promise<void> {
     const nowIso = options.nowIso ?? new Date().toISOString();
+    const complete = options.complete ?? true;
     const reportedIds = new Set<string>();
 
     for (const run of runs) {
@@ -108,19 +120,21 @@ export class InMemoryRunStore implements RunStore {
       });
     }
 
-    for (const [id, existing] of this.runs.entries()) {
-      if (
-        existing.machineId === machineId &&
-        (existing.status === 'running' || existing.status === 'queued') &&
-        !reportedIds.has(id)
-      ) {
-        this.runs.set(id, {
-          ...existing,
-          status: 'stopped',
-          endedAt: existing.endedAt ?? nowIso,
-          updatedAt: nowIso,
-          exitReason: existing.exitReason ?? 'not_reported_in_snapshot',
-        });
+    if (complete) {
+      for (const [id, existing] of this.runs.entries()) {
+        if (
+          existing.machineId === machineId &&
+          (existing.status === 'running' || existing.status === 'queued') &&
+          !reportedIds.has(id)
+        ) {
+          this.runs.set(id, {
+            ...existing,
+            status: 'stopped',
+            endedAt: existing.endedAt ?? nowIso,
+            updatedAt: nowIso,
+            exitReason: existing.exitReason ?? 'not_reported_in_snapshot',
+          });
+        }
       }
     }
   }
@@ -131,6 +145,7 @@ export class InMemoryRunStore implements RunStore {
       if (filter.projectId !== undefined && run.projectId !== filter.projectId) return false;
       if (filter.ticketId !== undefined && run.ticketId !== filter.ticketId) return false;
       if (filter.status !== undefined && run.status !== filter.status) return false;
+      if (filter.statuses !== undefined && !filter.statuses.includes(run.status)) return false;
       if (filter.runner !== undefined && run.runner !== filter.runner) return false;
       return true;
     });
@@ -216,6 +231,7 @@ export class PostgresRunStore implements RunStore {
     options: UpsertMachineRunsOptions = {},
   ): Promise<void> {
     const nowIso = options.nowIso ?? new Date().toISOString();
+    const complete = options.complete ?? true;
     await inTransaction(this.pool, async (client) => {
       const reportedIds: string[] = [];
       for (const run of runs) {
@@ -281,29 +297,31 @@ export class PostgresRunStore implements RunStore {
         );
       }
 
-      if (reportedIds.length === 0) {
-        await client.query(
-          `UPDATE machine_runs
-             SET status = 'stopped',
-                 ended_at = COALESCE(ended_at, $2::timestamptz),
-                 updated_at = $2::timestamptz,
-                 exit_reason = COALESCE(exit_reason, 'not_reported_in_snapshot')
-           WHERE machine_id = $1
-             AND status IN ('running', 'queued')`,
-          [machineId, nowIso],
-        );
-      } else {
-        await client.query(
-          `UPDATE machine_runs
-             SET status = 'stopped',
-                 ended_at = COALESCE(ended_at, $2::timestamptz),
-                 updated_at = $2::timestamptz,
-                 exit_reason = COALESCE(exit_reason, 'not_reported_in_snapshot')
-           WHERE machine_id = $1
-             AND status IN ('running', 'queued')
-             AND NOT (id = ANY($3::text[]))`,
-          [machineId, nowIso, reportedIds],
-        );
+      if (complete) {
+        if (reportedIds.length === 0) {
+          await client.query(
+            `UPDATE machine_runs
+               SET status = 'stopped',
+                   ended_at = COALESCE(ended_at, $2::timestamptz),
+                   updated_at = $2::timestamptz,
+                   exit_reason = COALESCE(exit_reason, 'not_reported_in_snapshot')
+             WHERE machine_id = $1
+               AND status IN ('running', 'queued')`,
+            [machineId, nowIso],
+          );
+        } else {
+          await client.query(
+            `UPDATE machine_runs
+               SET status = 'stopped',
+                   ended_at = COALESCE(ended_at, $2::timestamptz),
+                   updated_at = $2::timestamptz,
+                   exit_reason = COALESCE(exit_reason, 'not_reported_in_snapshot')
+             WHERE machine_id = $1
+               AND status IN ('running', 'queued')
+               AND NOT (id = ANY($3::text[]))`,
+            [machineId, nowIso, reportedIds],
+          );
+        }
       }
     });
   }
@@ -327,6 +345,11 @@ export class PostgresRunStore implements RunStore {
     if (filter.status !== undefined) {
       params.push(filter.status);
       conditions.push(`status = $${params.length}`);
+    }
+    if (filter.statuses !== undefined) {
+      if (filter.statuses.length === 0) return [];
+      params.push([...filter.statuses]);
+      conditions.push(`status = ANY($${params.length}::text[])`);
     }
     if (filter.runner !== undefined) {
       params.push(filter.runner);

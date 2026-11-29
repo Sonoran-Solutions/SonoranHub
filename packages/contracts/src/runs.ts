@@ -7,7 +7,10 @@ export const AGENT_RUNS_SNAPSHOT_MAX_ITEMS = 100;
 export const RUNS_LIST_MAX_LIMIT = 500;
 export const RUNS_LIST_DEFAULT_LIMIT = 100;
 
-const boundedString = (max: number) => z.string().trim().min(1).max(max);
+const noNulBytes = (value: string) => !value.includes('\u0000');
+
+const boundedString = (max: number) =>
+  z.string().trim().min(1).max(max).refine(noNulBytes, 'must not contain NUL bytes');
 const timestampSchema = z.string().datetime({ offset: true });
 const int32 = z.number().int().finite().min(-2_147_483_648).max(2_147_483_647);
 const nonNegativeInt32 = z.number().int().finite().min(0).max(2_147_483_647);
@@ -35,7 +38,27 @@ const prUrlSchema = z
   .string()
   .url()
   .max(512)
-  .refine((value) => /^https?:\/\//i.test(value), 'prUrl must use http or https');
+  .refine(noNulBytes, 'must not contain NUL bytes')
+  .refine((value) => {
+    try {
+      const rawPath = value.replace(/^https?:\/\/[^/?#]*/i, '').split(/[?#]/, 1)[0] ?? '';
+      if (/(?:^|\/)(?:\.\.|%2e%2e)(?:\/|$)/i.test(rawPath)) return false;
+      const parsed = new URL(value);
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        Boolean(parsed.hostname) &&
+        parsed.username === '' &&
+        parsed.password === '' &&
+        parsed.search === '' &&
+        parsed.hash === '' &&
+        parsed.pathname !== '/' &&
+        !parsed.pathname.includes('..') &&
+        !parsed.pathname.toLowerCase().includes('%00')
+      );
+    } catch {
+      return false;
+    }
+  }, 'prUrl must be a clean http or https URL without credentials, query, or fragment');
 
 export const runStatusSchema = z.enum([
   'queued',
@@ -101,7 +124,7 @@ const runMachineStatusSchema = z.enum(['ONLINE', 'STALE', 'OFFLINE']);
 
 export const machineRunRecordSchema = z
   .object({
-    id: z.string().min(1).max(300),
+    id: boundedString(1024),
     runId: runIdSchema,
     machineId: machineIdSchema,
     machineName: boundedString(100),

@@ -458,6 +458,12 @@ export class MachineHub {
       filter.limit === undefined
         ? RUNS_LIST_DEFAULT_LIMIT
         : Math.min(RUNS_LIST_MAX_LIMIT, Math.max(1, Math.trunc(filter.limit)));
+    const persistedStatuses: readonly RunStatus[] | undefined =
+      filter.status === 'stale'
+        ? ['running', 'queued', 'stale']
+        : filter.status === 'running' || filter.status === 'queued'
+          ? ['running', 'queued']
+          : filter.statuses;
 
     const persistedRuns = await this.runStore.listRuns({
       ...(filter.machineId !== undefined ? { machineId: filter.machineId } : {}),
@@ -465,9 +471,13 @@ export class MachineHub {
       ...(filter.ticketId !== undefined ? { ticketId: filter.ticketId } : {}),
       ...(filter.runner !== undefined ? { runner: filter.runner } : {}),
       ...(needsPostProjectionStatusFilter
-        ? { limit: RUNS_LIST_MAX_LIMIT }
+        ? {
+            statuses: persistedStatuses,
+            limit: RUNS_LIST_MAX_LIMIT,
+          }
         : {
             ...(filter.status !== undefined ? { status: filter.status } : {}),
+            ...(persistedStatuses !== undefined ? { statuses: persistedStatuses } : {}),
             limit: requestedLimit,
           }),
     });
@@ -715,13 +725,15 @@ export class MachineHub {
       this.reject(socket, 'non_monotonic_sequence', 'Heartbeat sequence must increase');
       return;
     }
+    let persisted: boolean;
     try {
-      await this.updateHeartbeat(state.machineId, message);
+      persisted = await this.updateHeartbeat(socket, state, state.machineId, message);
     } catch {
+      if (!this.isLiveSessionSocket(socket, state)) return;
       this.reject(socket, 'invalid_telemetry', 'Telemetry could not be persisted');
       return;
     }
-    if (state.terminal || this.shuttingDown) return;
+    if (!persisted || !this.isLiveSessionSocket(socket, state)) return;
     state.session.lastSequence = message.sequence;
     state.session.lastHeartbeatReceivedAt = this.now();
     this.transitionStatus(state.session, this.statusForSession(state.session));
@@ -814,6 +826,7 @@ export class MachineHub {
     if (message.heavySlots !== undefined) {
       try {
         const current = await this.store.get(machineId);
+        if (!this.isLiveSessionSocket(socket, state)) return;
         if (!current) {
           this.reject(socket, 'invalid_identity', 'Machine identity was not registered');
           return;
@@ -823,10 +836,12 @@ export class MachineHub {
           heavySlots: message.heavySlots,
         });
       } catch {
+        if (!this.isLiveSessionSocket(socket, state)) return;
         this.reject(socket, 'invalid_telemetry', 'Heavy slot state could not be persisted');
         return;
       }
     }
+    if (!this.isLiveSessionSocket(socket, state)) return;
 
     // Read-only resolution of projectHint -> projectId and ticketKey -> ticketId.
     // INVARIANT: Runs snapshots NEVER mutate tickets or projects.
@@ -896,17 +911,19 @@ export class MachineHub {
       });
     }
 
-    if (state.terminal || this.shuttingDown) return;
+    if (!this.isLiveSessionSocket(socket, state)) return;
     try {
       await this.runStore.upsertMachineRuns(machineId, resolvedRuns, {
         nowIso: new Date(this.now()).toISOString(),
+        complete: message.complete,
       });
     } catch {
+      if (!this.isLiveSessionSocket(socket, state)) return;
       this.reject(socket, 'invalid_telemetry', 'Runs snapshot could not be persisted');
       return;
     }
 
-    if (state.terminal || this.shuttingDown) return;
+    if (!this.isLiveSessionSocket(socket, state)) return;
     this.emitEvent({
       type: 'agent.runs_snapshot_received',
       ...this.sessionMetadata(state.session),
@@ -1002,16 +1019,29 @@ export class MachineHub {
   }
 
   private async updateHeartbeat(
+    socket: WebSocket,
+    state: ConnectionState,
     machineId: string,
     message: Extract<AgentClientMessage, { type: 'agent.heartbeat' }>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const current = await this.store.get(machineId);
+    if (!this.isLiveSessionSocket(socket, state)) return false;
     if (!current) throw new Error('machine identity was not registered');
     await this.store.upsert({
       ...current,
       lastSeenAt: new Date(this.now()).toISOString(),
       telemetry: message.telemetry,
     });
+    return this.isLiveSessionSocket(socket, state);
+  }
+
+  private isLiveSessionSocket(socket: WebSocket, state: ConnectionState): boolean {
+    return (
+      !state.terminal &&
+      !this.shuttingDown &&
+      state.machineId !== undefined &&
+      this.sessions.get(state.machineId)?.socket === socket
+    );
   }
 
   private statusFor(machineId: string): MachineSummary['status'] {
@@ -1114,6 +1144,7 @@ export class MachineHub {
   }
 
   private cleanupConnection(socket: WebSocket, state: ConnectionState): void {
+    state.terminal = true;
     if (state.helloTimer) clearTimeout(state.helloTimer);
     state.helloTimer = undefined;
     this.detachSession(socket, state, state.closeReason ?? 'socket_closed');

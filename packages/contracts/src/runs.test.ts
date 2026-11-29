@@ -118,8 +118,12 @@ describe('Runs and heavy-slot contracts', () => {
       runs: [validRunItem],
       heavySlots: validHeavySlots,
     };
-    expect(agentClientMessageSchema.parse(snapshot)).toEqual(snapshot);
-    expect(agentRunsSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+    expect(agentClientMessageSchema.parse(snapshot)).toEqual({ ...snapshot, complete: true });
+    expect(agentRunsSnapshotSchema.parse(snapshot)).toEqual({ ...snapshot, complete: true });
+    expect(agentRunsSnapshotSchema.parse({ ...snapshot, complete: false })).toEqual({
+      ...snapshot,
+      complete: false,
+    });
 
     expect(
       agentClientMessageSchema.safeParse({
@@ -136,6 +140,78 @@ describe('Runs and heavy-slot contracts', () => {
       agentRunsSnapshotSchema.safeParse({
         ...snapshot,
         runs: tooManyRuns,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('rejects NUL bytes and unsafe PR URLs cleanly', () => {
+    expect(
+      agentRunSnapshotItemSchema.safeParse({ ...validRunItem, label: 'bad\u0000label' }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({ ...validRunItem, runner: 'cod\u0000ex' }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({ ...validRunItem, kind: 'agent\u0000run' }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({ ...validRunItem, projectHint: 'Repo\u0000Name' })
+        .success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({ ...validRunItem, model: 'gpt-5\u0000' }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({ ...validRunItem, exitReason: 'oops\u0000reason' })
+        .success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({
+        ...validRunItem,
+        prUrl: 'https://github.com/acme/repo/pull/1\u0000',
+      }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({
+        ...validRunItem,
+        prUrl: 'https://user:secret@github.com/acme/repo/pull/1',
+      }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({
+        ...validRunItem,
+        prUrl: 'https://github.com/acme/repo/pull/1?token=secret',
+      }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({
+        ...validRunItem,
+        prUrl: 'https://github.com/acme/repo/pull/1#diff-1',
+      }).success,
+    ).toBe(false);
+    expect(
+      agentRunSnapshotItemSchema.safeParse({
+        ...validRunItem,
+        prUrl: 'https://github.com/acme/repo/pull/1%00',
+      }).success,
+    ).toBe(false);
+    expect(runsQuerySchema.safeParse({ runner: 'cod\u0000ex' }).success).toBe(false);
+    expect(
+      machineRunRecordSchema.safeParse({
+        id: 'main-pc:run\u00001',
+        ...validRunItem,
+        machineId: 'main-pc',
+        machineName: 'Main PC',
+        machineStatus: 'ONLINE',
+      }).success,
+    ).toBe(false);
+    expect(
+      machineRunRecordSchema.safeParse({
+        id: 'main-pc:run-1',
+        ...validRunItem,
+        machineId: 'main-pc',
+        machineName: 'Main\u0000PC',
+        machineStatus: 'ONLINE',
       }).success,
     ).toBe(false);
   });

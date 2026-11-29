@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   collectOrchestratorJobs,
+  collectOrchestratorJobsResult,
   linuxDevMajorMinor,
   probeHeavySlots,
 } from './heavySlotCollector.js';
@@ -198,5 +199,118 @@ describe('heavySlotCollector', () => {
       status: 'queued',
       label: 'Waiting for slot',
     });
+  });
+
+  it('maps dispatch.sh execution_status (timed_out rc=143, no_cases rc=0) and redacts credentials/paths/PR URLs', async () => {
+    const runsDir = await mkdtemp(join(tmpdir(), 'sonoran-orch-exec-status-'));
+    const now = new Date('2026-11-28T16:00:00.000Z');
+    const recentDir = join(runsDir, '20261128T153000Z-dispatch');
+
+    // 1. execution_status: 'timed_out' with exit code 143
+    const timedOutAttempt = join(recentDir, 'timeout-task', 'attempt-1');
+    await mkdir(timedOutAttempt, { recursive: true });
+    await writeFile(
+      join(timedOutAttempt, 'result.json'),
+      JSON.stringify({
+        executor: 'codex',
+        execution_status: 'timed_out',
+        rc: 143,
+        duration_s: 600,
+        label: 'Hardening run with Bearer ghp_1234567890abcdef in /home/dq/worktree',
+        pr_url: 'https://user:pass@github.com/acme/SonoranHub/pull/91?secret=1#top',
+      }),
+      'utf8',
+    );
+
+    // 2. execution_status: 'no_cases' with exit code 0 -> MUST map to failed + exitReason: 'no_cases'
+    const noCasesAttempt = join(recentDir, 'empty-suite-task', 'attempt-1');
+    await mkdir(noCasesAttempt, { recursive: true });
+    await writeFile(
+      join(noCasesAttempt, 'sup.json'),
+      JSON.stringify({
+        executor: 'claude',
+        execution_status: 'no_cases',
+        rc: 0,
+      }),
+      'utf8',
+    );
+    await writeFile(
+      join(noCasesAttempt, 'result.json'),
+      JSON.stringify({
+        rc: 0,
+        label: 'Suite run token=sk-abcdef1234567890',
+      }),
+      'utf8',
+    );
+
+    // 3. Active PID with credentials & host path in metadata
+    await mkdir(join(recentDir, 'active'), { recursive: true });
+    await writeFile(
+      join(recentDir, 'active', 'live-job.pid'),
+      JSON.stringify({
+        pid: 6001,
+        executor: 'codex',
+        label: 'Deploy using password=topsecret from C:\\Users\\dq\\repo',
+        pr_url: 'https://token:xyz@github.com/acme/SonoranHub/pull/92?x=1#frag',
+      }),
+      'utf8',
+    );
+
+    const result = await collectOrchestratorJobsResult({
+      orchestratorRunsDir: runsDir,
+      isPidAlive: (pid) => pid === 6001,
+      now: () => now,
+    });
+    expect(result.complete).toBe(true);
+
+    const byId = new Map(result.runs.map((job) => [job.runId, job]));
+
+    const timedOut = byId.get('20261128T153000Z-dispatch:timeout-task:attempt-1');
+    expect(timedOut).toMatchObject({
+      status: 'timed_out',
+      exitCode: 143,
+      exitReason: 'timed_out',
+      durationMs: 600_000,
+      prUrl: 'https://github.com/acme/SonoranHub/pull/91',
+    });
+    expect(timedOut?.label).not.toContain('ghp_1234567890abcdef');
+    expect(timedOut?.label).not.toContain('/home/dq');
+    expect(timedOut?.label).toContain('[REDACTED]');
+    expect(timedOut?.label).toContain('[path]');
+
+    const noCases = byId.get('20261128T153000Z-dispatch:empty-suite-task:attempt-1');
+    expect(noCases).toMatchObject({
+      status: 'failed',
+      exitCode: 0,
+      exitReason: 'no_cases',
+    });
+    expect(noCases?.label).not.toContain('sk-abcdef1234567890');
+    expect(noCases?.label).toContain('[REDACTED]');
+
+    const liveJob = byId.get('20261128T153000Z-dispatch:live-job');
+    expect(liveJob).toMatchObject({
+      status: 'running',
+      prUrl: 'https://github.com/acme/SonoranHub/pull/92',
+    });
+    expect(liveJob?.label).not.toContain('topsecret');
+    expect(liveJob?.label).not.toContain('C:\\Users\\dq');
+    expect(liveJob?.label).toContain('[REDACTED]');
+    expect(liveJob?.label).toContain('[path]');
+  });
+
+  it('marks collectOrchestratorJobsResult incomplete when more than 10 recent run dirs exist', async () => {
+    const runsDir = await mkdtemp(join(tmpdir(), 'sonoran-orch-many-'));
+    const now = new Date('2026-11-28T16:00:00.000Z');
+    for (let i = 0; i < 11; i += 1) {
+      await mkdir(join(runsDir, `20261128T15${String(i).padStart(2, '0')}00Z-run`), {
+        recursive: true,
+      });
+    }
+
+    const result = await collectOrchestratorJobsResult({
+      orchestratorRunsDir: runsDir,
+      now: () => now,
+    });
+    expect(result.complete).toBe(false);
   });
 });
