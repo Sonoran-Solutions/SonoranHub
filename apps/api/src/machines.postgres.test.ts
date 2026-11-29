@@ -37,7 +37,7 @@ describe.skipIf(!hasDatabase)('PostgresMachineStore', () => {
   let store: PostgresMachineStore;
 
   beforeAll(async () => {
-    await pool?.query('TRUNCATE TABLE machines');
+    await pool?.query('TRUNCATE TABLE machines CASCADE');
     store = new PostgresMachineStore(pool!);
   });
 
@@ -66,7 +66,7 @@ describe.skipIf(!hasDatabase)('PostgresMachineActionStore', () => {
   let actionStore: PostgresMachineActionStore;
 
   beforeAll(async () => {
-    await pool?.query('TRUNCATE TABLE machine_actions, machines');
+    await pool?.query('TRUNCATE TABLE machine_actions, machines CASCADE');
     machineStore = new PostgresMachineStore(pool!);
     actionStore = new PostgresMachineActionStore(pool!);
     await machineStore.upsert(machine);

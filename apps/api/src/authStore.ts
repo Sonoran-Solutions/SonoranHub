@@ -235,12 +235,14 @@ export class InMemoryAuthStore implements AuthStore {
     revokedAt: Date,
     options?: { readonly exceptSessionId?: string },
   ): Promise<number> {
+    const revokedAtMs = revokedAt.getTime();
     const revokedAtIso = revokedAt.toISOString();
     let count = 0;
     for (const [id, session] of this.sessionsById.entries()) {
       if (
         session.accountId === accountId &&
         session.revokedAt === null &&
+        Date.parse(session.expiresAt) > revokedAtMs &&
         id !== options?.exceptSessionId
       ) {
         this.sessionsById.set(id, {
@@ -421,7 +423,7 @@ export class PostgresAuthStore implements AuthStore {
       const revokeResult = await client.query(
         `UPDATE user_sessions
          SET revoked_at = $2
-         WHERE account_id = $1 AND revoked_at IS NULL AND id <> $3`,
+         WHERE account_id = $1 AND revoked_at IS NULL AND expires_at > $2 AND id <> $3`,
         [accountId, nowIso, exceptSessionId],
       );
       await client.query('COMMIT');
@@ -519,7 +521,7 @@ export class PostgresAuthStore implements AuthStore {
       const result = await this.pool.query(
         `UPDATE user_sessions
          SET revoked_at = $2
-         WHERE account_id = $1 AND revoked_at IS NULL AND id <> $3`,
+         WHERE account_id = $1 AND revoked_at IS NULL AND expires_at > $2 AND id <> $3`,
         [accountId, revokedAt.toISOString(), options.exceptSessionId],
       );
       return result.rowCount ?? 0;
@@ -528,7 +530,7 @@ export class PostgresAuthStore implements AuthStore {
     const result = await this.pool.query(
       `UPDATE user_sessions
        SET revoked_at = $2
-       WHERE account_id = $1 AND revoked_at IS NULL`,
+       WHERE account_id = $1 AND revoked_at IS NULL AND expires_at > $2`,
       [accountId, revokedAt.toISOString()],
     );
     return result.rowCount ?? 0;
