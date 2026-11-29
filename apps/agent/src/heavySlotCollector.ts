@@ -14,10 +14,13 @@ import {
   extractProjectHint,
   extractSafePrUrl,
   extractTicketKey,
+  isNodeErrorWithCode,
   normalizeSlotMode,
   normalizeTimestamp,
   readBoundedUtf8File,
   sanitizeBoundedText,
+  sanitizeExitReason,
+  sanitizeMetadataLabel,
   sanitizeRunId,
   type IsPidAliveFn,
 } from './runsCollector.js';
@@ -54,6 +57,11 @@ export interface CollectOrchestratorJobsOptions {
   readonly orchestratorRunsDir?: string;
   readonly isPidAlive?: IsPidAliveFn;
   readonly now?: () => Date;
+}
+
+export interface CollectOrchestratorJobsResult {
+  readonly runs: AgentRunSnapshotItem[];
+  readonly complete: boolean;
 }
 
 export function linuxDevMajorMinor(dev: number | bigint): { major: number; minor: number } {
@@ -236,16 +244,17 @@ function parseInteger(value: unknown): number | undefined {
 function mapExplicitStatus(
   record: Record<string, unknown>,
   isPidAlive: IsPidAliveFn,
-): RunStatus | undefined {
-  const raw = typeof record.status === 'string' ? record.status.trim().toLowerCase() : undefined;
+): { status: RunStatus; impliedExitReason?: string } | undefined {
+  const rawStatusValue = record.execution_status ?? record.executionStatus ?? record.status;
+  const raw = typeof rawStatusValue === 'string' ? rawStatusValue.trim().toLowerCase() : undefined;
   if (raw) {
-    if (raw === 'queued') return 'queued';
+    if (raw === 'queued') return { status: 'queued' };
     if (raw === 'running' || raw === 'in_progress') {
       const pid = parseInteger(record.pid);
       if (pid !== undefined && pid > 0 && !isPidAlive(pid)) {
-        return 'stopped';
+        return { status: 'stopped', impliedExitReason: 'process_exited_without_footer' };
       }
-      return 'running';
+      return { status: 'running' };
     }
     if (
       raw === 'succeeded' ||
@@ -254,31 +263,48 @@ function mapExplicitStatus(
       raw === 'ok' ||
       raw === 'completed'
     ) {
-      return 'succeeded';
+      return { status: 'succeeded' };
     }
     if (raw === 'timed_out' || raw === 'timeout') {
-      return 'timed_out';
+      return { status: 'timed_out', impliedExitReason: 'timed_out' };
     }
     if (
       raw === 'stopped' ||
       raw === 'cancelled' ||
       raw === 'canceled' ||
       raw === 'killed' ||
-      raw === 'aborted'
+      raw === 'aborted' ||
+      raw === 'interrupted'
     ) {
-      return 'stopped';
+      return { status: 'stopped' };
     }
-    if (raw === 'failed' || raw === 'fail' || raw === 'error' || raw === 'crashed') {
-      return 'failed';
+    if (raw === 'no_cases') {
+      return { status: 'failed', impliedExitReason: 'no_cases' };
+    }
+    if (
+      raw === 'failed' ||
+      raw === 'fail' ||
+      raw === 'error' ||
+      raw === 'crashed' ||
+      raw === 'invalid_selection' ||
+      raw === 'output_flood' ||
+      raw === 'low_disk'
+    ) {
+      return {
+        status: 'failed',
+        ...(raw === 'invalid_selection' || raw === 'output_flood' || raw === 'low_disk'
+          ? { impliedExitReason: raw }
+          : {}),
+      };
     }
     if (raw === 'stale') {
-      return 'stale';
+      return { status: 'stale' };
     }
   }
-  if (record.timed_out === true) return 'timed_out';
+  if (record.timed_out === true) return { status: 'timed_out', impliedExitReason: 'timed_out' };
   const rc = parseInteger(record.rc ?? record.exit_code ?? record.exitCode);
   if (rc !== undefined) {
-    return rc === 0 ? 'succeeded' : 'failed';
+    return { status: rc === 0 ? 'succeeded' : 'failed' };
   }
   return undefined;
 }
@@ -311,6 +337,7 @@ function extractDurationMs(record: Record<string, unknown>): number | undefined 
 async function readOptionalJsonFile(filePath: string): Promise<{
   data?: Record<string, unknown>;
   mtimeMs?: number;
+  readError?: boolean;
 }> {
   try {
     const info = await stat(filePath);
@@ -318,8 +345,8 @@ async function readOptionalJsonFile(filePath: string): Promise<{
     const content = await readBoundedUtf8File(filePath, MAX_RESULT_FILE_BYTES);
     const data = parseJsonObject(content);
     return data ? { data, mtimeMs: info.mtimeMs } : {};
-  } catch {
-    return {};
+  } catch (error) {
+    return isNodeErrorWithCode(error, 'ENOENT') ? {} : { readError: true };
   }
 }
 
@@ -327,10 +354,10 @@ async function readOptionalJsonFile(filePath: string): Promise<{
  * Read-only scan of supervised dispatch.sh / supervise.py runs under orchestratorRunsDir.
  * Inspects up to the newest 10 run directories modified within 24 hours.
  */
-export async function collectOrchestratorJobs(
+export async function collectOrchestratorJobsResult(
   options: CollectOrchestratorJobsOptions,
-): Promise<AgentRunSnapshotItem[]> {
-  if (!options.orchestratorRunsDir) return [];
+): Promise<CollectOrchestratorJobsResult> {
+  if (!options.orchestratorRunsDir) return { runs: [], complete: true };
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
   const nowDate = (options.now ?? (() => new Date()))();
   const nowMs = nowDate.getTime();
@@ -340,10 +367,14 @@ export async function collectOrchestratorJobs(
   let rootEntries;
   try {
     rootEntries = await readdir(options.orchestratorRunsDir, { withFileTypes: true });
-  } catch {
-    return [];
+  } catch (error) {
+    return {
+      runs: [],
+      complete: isNodeErrorWithCode(error, 'ENOENT'),
+    };
   }
 
+  let complete = true;
   const runDirs: { name: string; path: string; mtimeMs: number }[] = [];
   for (const entry of rootEntries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
@@ -353,12 +384,18 @@ export async function collectOrchestratorJobs(
       if (info.mtimeMs >= cutoffMs) {
         runDirs.push({ name: entry.name, path: dirPath, mtimeMs: info.mtimeMs });
       }
-    } catch {
+    } catch (error) {
+      if (!isNodeErrorWithCode(error, 'ENOENT')) {
+        complete = false;
+      }
       continue;
     }
   }
 
   runDirs.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  if (runDirs.length > MAX_RECENT_RUN_DIRS) {
+    complete = false;
+  }
   const items: AgentRunSnapshotItem[] = [];
 
   for (const runDir of runDirs.slice(0, MAX_RECENT_RUN_DIRS)) {
@@ -382,8 +419,8 @@ export async function collectOrchestratorJobs(
           if (!runId) continue;
 
           const label =
-            sanitizeBoundedText(metadata?.label, 200) ??
-            sanitizeBoundedText(baseName, 200) ??
+            sanitizeMetadataLabel(metadata?.label, 200) ??
+            sanitizeMetadataLabel(baseName, 200) ??
             runId;
           const runner =
             sanitizeBoundedText(metadata?.executor ?? metadata?.runner, 64) ?? 'orchestrator';
@@ -415,19 +452,27 @@ export async function collectOrchestratorJobs(
             ...(parentRunId && parentRunId !== runId ? { parentRunId } : {}),
           });
           if (parsed.success) items.push(parsed.data);
-        } catch {
+        } catch (error) {
+          if (!isNodeErrorWithCode(error, 'ENOENT')) {
+            complete = false;
+          }
           continue;
         }
       }
-    } catch {
-      // No active/ directory in this run dir.
+    } catch (error) {
+      if (!isNodeErrorWithCode(error, 'ENOENT')) {
+        complete = false;
+      }
     }
 
     // 2. Scan <task>/attempt-<n>/result.json and sup.json
     let taskEntries;
     try {
       taskEntries = await readdir(runDir.path, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (!isNodeErrorWithCode(error, 'ENOENT')) {
+        complete = false;
+      }
       continue;
     }
 
@@ -443,7 +488,10 @@ export async function collectOrchestratorJobs(
       let attemptEntries;
       try {
         attemptEntries = await readdir(taskPath, { withFileTypes: true });
-      } catch {
+      } catch (error) {
+        if (!isNodeErrorWithCode(error, 'ENOENT')) {
+          complete = false;
+        }
         continue;
       }
 
@@ -456,17 +504,36 @@ export async function collectOrchestratorJobs(
         }))
         .sort((left, right) => right.num - left.num);
 
+      if (attempts.length > 5) {
+        complete = false;
+      }
+
       for (const attempt of attempts.slice(0, 5)) {
         const resultFile = await readOptionalJsonFile(join(attempt.path, 'result.json'));
         const supFile = await readOptionalJsonFile(join(attempt.path, 'sup.json'));
+        if (resultFile.readError || supFile.readError) {
+          complete = false;
+        }
         if (!resultFile.data && !supFile.data) continue;
 
         const merged: Record<string, unknown> = {
           ...(supFile.data ?? {}),
           ...(resultFile.data ?? {}),
         };
-        const status = mapExplicitStatus(merged, isPidAlive);
-        if (!status) continue;
+        const statusSource =
+          resultFile.data &&
+          (resultFile.data.execution_status !== undefined ||
+            resultFile.data.executionStatus !== undefined ||
+            resultFile.data.status !== undefined ||
+            resultFile.data.timed_out !== undefined ||
+            resultFile.data.rc !== undefined ||
+            resultFile.data.exit_code !== undefined ||
+            resultFile.data.exitCode !== undefined)
+            ? { ...merged, status: resultFile.data.status }
+            : merged;
+        const mapped = mapExplicitStatus(statusSource, isPidAlive);
+        if (!mapped) continue;
+        const { status } = mapped;
 
         const runId = sanitizeRunId(
           merged.run_id ?? merged.runId ?? `${runDir.name}:${taskEntry.name}:${attempt.name}`,
@@ -476,8 +543,8 @@ export async function collectOrchestratorJobs(
         const runner = sanitizeBoundedText(merged.executor ?? merged.runner, 64) ?? 'orchestrator';
         const kind = sanitizeBoundedText(merged.kind, 64) ?? 'orchestrator_job';
         const label =
-          sanitizeBoundedText(merged.label, 200) ??
-          sanitizeBoundedText(taskEntry.name, 200) ??
+          sanitizeMetadataLabel(merged.label, 200) ??
+          sanitizeMetadataLabel(taskEntry.name, 200) ??
           runId;
         const projectHint = extractProjectHint(merged.project ?? merged.repo ?? merged.workdir);
         const ticketKey = extractTicketKey(merged.ticket_key, merged.ticketKey, label);
@@ -487,12 +554,13 @@ export async function collectOrchestratorJobs(
           merged.slot_mode ?? merged.slotMode ?? merged.heavy_slot,
         );
         const exitCode = parseInteger(merged.rc ?? merged.exit_code ?? merged.exitCode);
-        const rawReason = sanitizeBoundedText(
+        const rawReason = sanitizeExitReason(
           merged.failure_class ?? merged.stop_reason ?? merged.exit_reason ?? merged.exitReason,
           200,
         );
         const exitReason =
           rawReason ??
+          mapped.impliedExitReason ??
           (status === 'failed' && exitCode !== undefined ? `exit_code_${exitCode}` : undefined);
         const durationMs = extractDurationMs(merged);
 
@@ -539,5 +607,12 @@ export async function collectOrchestratorJobs(
     }
   }
 
-  return items;
+  return { runs: items, complete };
+}
+
+export async function collectOrchestratorJobs(
+  options: CollectOrchestratorJobsOptions,
+): Promise<AgentRunSnapshotItem[]> {
+  const result = await collectOrchestratorJobsResult(options);
+  return result.runs;
 }

@@ -11,9 +11,20 @@ import WebSocket from 'ws';
 import { describe, expect, it } from 'vitest';
 
 import { buildApp } from './app.js';
-import { InMemoryMachineStore, MachineHub } from './machines.js';
+import {
+  InMemoryMachineStore,
+  MachineHub,
+  type MachineAuditEvent,
+  type PersistedMachine,
+} from './machines.js';
 import { InMemoryProjectStore } from './projectStore.js';
-import { createRunRetentionManager, InMemoryRunStore, parseRunRetentionDays } from './runStore.js';
+import {
+  buildMachineRunRecordId,
+  createRunRetentionManager,
+  extractRunIdFromRecordId,
+  InMemoryRunStore,
+  parseRunRetentionDays,
+} from './runStore.js';
 import { createAuthenticatedTestContext } from './testAuth.js';
 
 class FakeSocket extends EventEmitter {
@@ -526,5 +537,399 @@ describe('Runs feed & heavy-slot API', () => {
 
     const remaining = await store.listRuns();
     expect(remaining.map((r) => r.runId).sort()).toEqual(['old-running', 'recent-terminal']);
+  });
+
+  it('prevents disconnected sockets from writing stale runs snapshots or heartbeats after async lookups resolve', async () => {
+    const baseMachineStore = new InMemoryMachineStore();
+    const projectStore = new InMemoryProjectStore();
+    const runStore = new InMemoryRunStore();
+    const events: MachineAuditEvent[] = [];
+
+    let releaseProjectLookup!: () => void;
+    let projectLookupStarted!: () => void;
+    const projectLookupStartedPromise = new Promise<void>((resolve) => {
+      projectLookupStarted = resolve;
+    });
+    const projectLookupGate = new Promise<void>((resolve) => {
+      releaseProjectLookup = resolve;
+    });
+
+    const delayedProjectStore: typeof projectStore = Object.assign(
+      Object.create(Object.getPrototypeOf(projectStore)),
+      projectStore,
+      {
+        async listProjects(options?: { readonly configuredOnly?: boolean }) {
+          projectLookupStarted();
+          await projectLookupGate;
+          return projectStore.listProjects(options);
+        },
+      },
+    );
+
+    let blockNextMachineGet = false;
+    let releaseMachineGet!: () => void;
+    let machineGetStarted!: () => void;
+    const machineGetStartedPromise = new Promise<void>((resolve) => {
+      machineGetStarted = resolve;
+    });
+    const machineGetGate = new Promise<void>((resolve) => {
+      releaseMachineGet = resolve;
+    });
+
+    const gatedMachineStore = {
+      async upsert(machine: PersistedMachine): Promise<void> {
+        await baseMachineStore.upsert(machine);
+      },
+      async get(machineId: string): Promise<PersistedMachine | undefined> {
+        if (blockNextMachineGet) {
+          blockNextMachineGet = false;
+          machineGetStarted();
+          await machineGetGate;
+        }
+        return baseMachineStore.get(machineId);
+      },
+      async list(): Promise<readonly PersistedMachine[]> {
+        return baseMachineStore.list();
+      },
+    };
+
+    let nowMs = Date.parse('2026-11-28T16:00:00.000Z');
+    const hub = new MachineHub({
+      store: gatedMachineStore,
+      runStore,
+      projectStore: delayedProjectStore,
+      eventSink: { emit: (event) => events.push(event) },
+      now: () => nowMs,
+    });
+
+    // 1. Disconnected socket during async project lookup in handleRunsSnapshot
+    const socket1 = new FakeSocket();
+    await connectAndHeartbeat(hub, socket1, 'machine-race');
+
+    socket1.message({
+      type: 'agent.runs.snapshot',
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      sentAt: '2026-11-28T16:00:01.000Z',
+      runs: [
+        {
+          runId: 'stale-snapshot-run',
+          runner: 'codex',
+          kind: 'agent_run',
+          label: 'Should not persist after disconnect',
+          projectHint: 'SonoranHub',
+          slotMode: 'shared',
+          status: 'running',
+          updatedAt: '2026-11-28T16:00:01.000Z',
+        },
+      ],
+    });
+    await projectLookupStartedPromise;
+
+    // Socket 1 disconnects while project lookup is in flight
+    socket1.emitClose();
+    releaseProjectLookup();
+    await flushMessages();
+
+    expect(await runStore.listRuns({ machineId: 'machine-race' })).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'agent.runs_snapshot_received')).toHaveLength(0);
+
+    // 2. Disconnected socket during async machine store lookup in updateHeartbeat
+    const socket2 = new FakeSocket();
+    await connectAndHeartbeat(hub, socket2, 'machine-race');
+    const beforeStaleHeartbeat = await baseMachineStore.get('machine-race');
+    expect(beforeStaleHeartbeat?.telemetry?.uptimeSeconds).toBe(120);
+
+    nowMs += 10_000;
+    blockNextMachineGet = true;
+    socket2.message({
+      type: 'agent.heartbeat',
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      sequence: 2,
+      sentAt: new Date(nowMs).toISOString(),
+      telemetry: {
+        ...telemetry,
+        capturedAt: new Date(nowMs).toISOString(),
+        uptimeSeconds: 9999,
+      },
+    });
+    await machineGetStartedPromise;
+
+    // Socket 2 disconnects before machineStore.get resolves
+    socket2.emitClose();
+    releaseMachineGet();
+    await flushMessages();
+
+    const afterDisconnect = await baseMachineStore.get('machine-race');
+    expect(afterDisconnect?.telemetry?.uptimeSeconds).toBe(120);
+    expect(hub.getMachineStatus('machine-race')).toBe('OFFLINE');
+    await hub.close();
+  });
+
+  it('reconciles omitted active runs only when snapshot complete === true', async () => {
+    let nowMs = Date.parse('2026-11-28T16:00:00.000Z');
+    const runStore = new InMemoryRunStore();
+    const hub = new MachineHub({
+      runStore,
+      now: () => nowMs,
+    });
+    const socket = new FakeSocket();
+    await connectAndHeartbeat(hub, socket, 'machine-partial');
+
+    // Initial complete snapshot reports run-a and run-b
+    socket.message({
+      type: 'agent.runs.snapshot',
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      sentAt: new Date(nowMs).toISOString(),
+      complete: true,
+      runs: [
+        {
+          runId: 'run-a',
+          runner: 'codex',
+          kind: 'agent_run',
+          label: 'Run A',
+          slotMode: 'shared',
+          status: 'running',
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+        {
+          runId: 'run-b',
+          runner: 'claude',
+          kind: 'orchestrator_job',
+          label: 'Run B',
+          slotMode: 'exclusive',
+          status: 'queued',
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+      ],
+    });
+    await flushMessages();
+
+    // Incomplete snapshot omits run-b -> run-b MUST stay queued (not stopped)
+    nowMs += 5_000;
+    socket.message({
+      type: 'agent.runs.snapshot',
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      sentAt: new Date(nowMs).toISOString(),
+      complete: false,
+      runs: [
+        {
+          runId: 'run-a',
+          runner: 'codex',
+          kind: 'agent_run',
+          label: 'Run A',
+          slotMode: 'shared',
+          status: 'running',
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+      ],
+    });
+    await flushMessages();
+
+    const afterPartial = new Map(
+      (await runStore.listRuns({ machineId: 'machine-partial' })).map((r) => [r.runId, r]),
+    );
+    expect(afterPartial.get('run-a')?.status).toBe('running');
+    expect(afterPartial.get('run-b')?.status).toBe('queued');
+
+    // Subsequent complete snapshot omits run-b -> run-b MUST now be marked stopped
+    nowMs += 5_000;
+    socket.message({
+      type: 'agent.runs.snapshot',
+      protocolVersion: AGENT_PROTOCOL_VERSION,
+      sentAt: new Date(nowMs).toISOString(),
+      complete: true,
+      runs: [
+        {
+          runId: 'run-a',
+          runner: 'codex',
+          kind: 'agent_run',
+          label: 'Run A',
+          slotMode: 'shared',
+          status: 'running',
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+      ],
+    });
+    await flushMessages();
+
+    const afterComplete = new Map(
+      (await runStore.listRuns({ machineId: 'machine-partial' })).map((r) => [r.runId, r]),
+    );
+    expect(afterComplete.get('run-a')?.status).toBe('running');
+    expect(afterComplete.get('run-b')).toMatchObject({
+      status: 'stopped',
+      exitReason: 'not_reported_in_snapshot',
+    });
+    await hub.close();
+  });
+
+  it('keeps active and stale runs visible under status filters even with 500+ newer terminal rows', async () => {
+    const auth = await createAuthenticatedTestContext();
+    const nowMs = Date.parse('2026-11-28T16:00:00.000Z');
+    const runStore = new InMemoryRunStore();
+    const hub = new MachineHub({
+      runStore,
+      now: () => nowMs,
+    });
+    const app = buildApp(undefined, {
+      authService: auth.authService,
+      machineHub: hub,
+    });
+
+    try {
+      const onlineSocket = new FakeSocket();
+      await connectAndHeartbeat(hub, onlineSocket, 'machine-online');
+
+      const offlineSocket = new FakeSocket();
+      await connectAndHeartbeat(hub, offlineSocket, 'machine-offline');
+      offlineSocket.emitClose();
+
+      // Seed older active runs on online & offline machines
+      await runStore.upsertMachineRuns('machine-online', [
+        {
+          runId: 'older-running',
+          runner: 'codex',
+          kind: 'agent_run',
+          label: 'Older running job',
+          projectId: null,
+          ticketId: null,
+          slotMode: 'shared',
+          status: 'running',
+          updatedAt: '2026-11-28T10:00:00.000Z',
+        },
+        {
+          runId: 'older-queued',
+          runner: 'codex',
+          kind: 'orchestrator_job',
+          label: 'Older queued job',
+          projectId: null,
+          ticketId: null,
+          slotMode: 'exclusive',
+          status: 'queued',
+          updatedAt: '2026-11-28T10:00:01.000Z',
+        },
+      ]);
+      await runStore.upsertMachineRuns('machine-offline', [
+        {
+          runId: 'older-stale',
+          runner: 'claude',
+          kind: 'agent_run',
+          label: 'Older offline running job',
+          projectId: null,
+          ticketId: null,
+          slotMode: 'shared',
+          status: 'running',
+          updatedAt: '2026-11-28T09:00:00.000Z',
+        },
+      ]);
+
+      // Seed 550 newer terminal rows on another machine so naive LIMIT 500 would hide older active/stale runs
+      const terminalRuns = Array.from({ length: 550 }, (_, index) => {
+        const ts = new Date(Date.parse('2026-11-28T12:00:00.000Z') + index * 1_000).toISOString();
+        return {
+          runId: `term-${index}`,
+          runner: 'codex',
+          kind: 'agent_run',
+          label: `Terminal ${index}`,
+          projectId: null,
+          ticketId: null,
+          slotMode: 'none' as const,
+          status: 'succeeded' as const,
+          updatedAt: ts,
+          endedAt: ts,
+          exitCode: 0,
+        };
+      });
+      await runStore.upsertMachineRuns('machine-history', terminalRuns);
+
+      const staleRes = await app.inject({
+        method: 'GET',
+        url: '/api/runs?status=stale',
+        headers: { cookie: auth.cookie },
+      });
+      expect(staleRes.statusCode).toBe(200);
+      expect(staleRes.json().runs.map((r: { runId: string }) => r.runId)).toEqual(['older-stale']);
+      expect(staleRes.json().runs[0]).toMatchObject({
+        status: 'stale',
+        staleReason: 'machine_offline',
+      });
+
+      const runningRes = await app.inject({
+        method: 'GET',
+        url: '/api/runs?status=running',
+        headers: { cookie: auth.cookie },
+      });
+      expect(runningRes.statusCode).toBe(200);
+      expect(runningRes.json().runs.map((r: { runId: string }) => r.runId)).toEqual([
+        'older-running',
+      ]);
+
+      const queuedRes = await app.inject({
+        method: 'GET',
+        url: '/api/runs?status=queued',
+        headers: { cookie: auth.cookie },
+      });
+      expect(queuedRes.statusCode).toBe(200);
+      expect(queuedRes.json().runs.map((r: { runId: string }) => r.runId)).toEqual([
+        'older-queued',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('uses colon-safe composite keys so (a:b, c) and (a, b:c) never collide', async () => {
+    const id1 = buildMachineRunRecordId('a:b', 'c');
+    const id2 = buildMachineRunRecordId('a', 'b:c');
+    expect(id1).toBe('a%3Ab:c');
+    expect(id2).toBe('a:b%3Ac');
+    expect(id1).not.toBe(id2);
+    expect(extractRunIdFromRecordId('a:b', id1)).toBe('c');
+    expect(extractRunIdFromRecordId('a', id2)).toBe('b:c');
+
+    const store = new InMemoryRunStore();
+    await store.upsertMachineRuns('a:b', [
+      {
+        runId: 'c',
+        runner: 'codex',
+        kind: 'agent_run',
+        label: 'Run on a:b',
+        projectId: null,
+        ticketId: null,
+        slotMode: 'none',
+        status: 'running',
+        updatedAt: '2026-11-28T16:00:00.000Z',
+      },
+    ]);
+    await store.upsertMachineRuns('a', [
+      {
+        runId: 'b:c',
+        runner: 'claude',
+        kind: 'agent_run',
+        label: 'Run on a',
+        projectId: null,
+        ticketId: null,
+        slotMode: 'none',
+        status: 'succeeded',
+        updatedAt: '2026-11-28T16:01:00.000Z',
+        endedAt: '2026-11-28T16:01:00.000Z',
+        exitCode: 0,
+      },
+    ]);
+
+    const all = await store.listRuns();
+    expect(all).toHaveLength(2);
+    expect(all.find((r) => r.machineId === 'a:b')).toMatchObject({
+      id: 'a%3Ab:c',
+      machineId: 'a:b',
+      runId: 'c',
+      label: 'Run on a:b',
+    });
+    expect(all.find((r) => r.machineId === 'a')).toMatchObject({
+      id: 'a:b%3Ac',
+      machineId: 'a',
+      runId: 'b:c',
+      label: 'Run on a',
+    });
   });
 });

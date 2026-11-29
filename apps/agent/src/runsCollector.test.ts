@@ -6,7 +6,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   collectRunlogRuns,
+  collectRunlogRunsResult,
   extractProjectHint,
+  extractSafePrUrl,
   extractTicketKey,
   MAX_LIFECYCLE_FILE_BYTES,
 } from './runsCollector.js';
@@ -245,5 +247,112 @@ describe('runsCollector', () => {
     expect(extractProjectHint('..')).toBeUndefined();
     expect(extractTicketKey('Fix bug in SON-108 now')).toBe('SON-108');
     expect(extractTicketKey('no ticket here', 'Review ABC-9')).toBe('ABC-9');
+  });
+
+  it('redacts credentials, host paths, raw stream snippets, and strips PR URL credentials/query/hash', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sonoran-runlogs-redact-'));
+
+    await writeFile(
+      join(dir, 'run-secrets.jsonl'),
+      [
+        JSON.stringify({
+          type: 'orchestrator.start',
+          run_id: 'run-secrets',
+          executor: 'codex',
+          label:
+            'Run SON-99 with Bearer supersecrettoken api_key=sk-1234567890abcdef in /home/dq/secret/repo',
+          project: '/home/dq/Projects/SonoranHub',
+          pr_url:
+            'https://alice:topsecret@github.com/acme/SonoranHub/pull/88/?token=ghp_1234567890abcdef#discussion_r1',
+          ts: '2026-11-28T16:00:00.000Z',
+        }),
+        JSON.stringify({
+          type: 'orchestrator.exit',
+          ts: '2026-11-28T16:01:00.000Z',
+          exit_code: 1,
+          exit_reason:
+            'failed calling https://bob:hunter2@api.example.com/v1 password="mypassword" at ~/private/key',
+        }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    await writeFile(
+      join(dir, 'run-raw-stream.jsonl'),
+      [
+        JSON.stringify({
+          type: 'orchestrator.start',
+          run_id: 'run-raw-stream',
+          executor: 'claude',
+          label: 'stderr: Traceback (most recent call last): secret',
+          session_title: 'Clean title',
+          ts: '2026-11-28T16:00:00.000Z',
+        }),
+        JSON.stringify({
+          type: 'orchestrator.exit',
+          ts: '2026-11-28T16:01:00.000Z',
+          exit_code: 1,
+          exit_reason: 'stdout: leaked output line',
+        }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    const result = await collectRunlogRunsResult({ runlogDir: dir });
+    expect(result.complete).toBe(true);
+    const byId = new Map(result.runs.map((run) => [run.runId, run]));
+
+    const secretRun = byId.get('run-secrets');
+    expect(secretRun).toBeDefined();
+    expect(secretRun!.prUrl).toBe('https://github.com/acme/SonoranHub/pull/88');
+    expect(secretRun!.label).not.toContain('supersecrettoken');
+    expect(secretRun!.label).not.toContain('sk-1234567890abcdef');
+    expect(secretRun!.label).not.toContain('/home/dq');
+    expect(secretRun!.label).toContain('[REDACTED]');
+    expect(secretRun!.label).toContain('[path]');
+    expect(secretRun!.exitReason).not.toContain('hunter2');
+    expect(secretRun!.exitReason).not.toContain('mypassword');
+    expect(secretRun!.exitReason).not.toContain('~/private/key');
+    expect(secretRun!.exitReason).toContain('[REDACTED]');
+    expect(secretRun!.exitReason).toContain('[path]');
+
+    const rawStreamRun = byId.get('run-raw-stream');
+    expect(rawStreamRun).toBeDefined();
+    expect(rawStreamRun!.label).toBe('Clean title');
+    expect(rawStreamRun!.exitReason).toBe('exit_code_1');
+
+    expect(extractSafePrUrl('https://user:pass@github.com/acme/repo/pull/1?foo=bar#baz')).toBe(
+      'https://github.com/acme/repo/pull/1',
+    );
+    expect(extractSafePrUrl('https://github.com/')).toBeUndefined();
+    expect(extractSafePrUrl('https://github.com/acme/../secret')).toBeUndefined();
+    expect(extractSafePrUrl('https://github.com/acme/repo/pull/1\u0000')).toBeUndefined();
+    expect(extractSafePrUrl('https://github.com/acme/sk-1234567890abcdef')).toBeUndefined();
+    expect(extractSafePrUrl('javascript:alert(1)')).toBeUndefined();
+  });
+
+  it('marks collectRunlogRunsResult incomplete when candidate files exceed maxFiles', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sonoran-runlogs-trunc-'));
+    for (let i = 0; i < 3; i += 1) {
+      await writeFile(
+        join(dir, `run-${i}.jsonl`),
+        `${JSON.stringify({
+          type: 'orchestrator.start',
+          run_id: `run-${i}`,
+          executor: 'codex',
+          pid: 1234,
+          ts: `2026-11-28T16:0${i}:00.000Z`,
+        })}\n`,
+        'utf8',
+      );
+    }
+
+    const truncated = await collectRunlogRunsResult({
+      runlogDir: dir,
+      maxFiles: 2,
+      isPidAlive: () => true,
+    });
+    expect(truncated.complete).toBe(false);
+    expect(truncated.runs).toHaveLength(2);
   });
 });
