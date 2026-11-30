@@ -19,7 +19,15 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 };
 
 const NO_CACHE_FILENAMES = new Set(['index.html', 'sw.js', 'manifest.webmanifest']);
-const RESERVED_PREFIXES = ['/api', '/agent', '/github', '/health'] as const;
+const RESERVED_PREFIXES = [
+  '/api',
+  '/agent',
+  '/github',
+  '/health',
+  '/mcp',
+  '/oauth',
+  '/.well-known',
+] as const;
 
 export function isReservedBackendPath(pathname: string): boolean {
   return RESERVED_PREFIXES.some(

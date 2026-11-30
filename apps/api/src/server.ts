@@ -5,6 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { buildApp } from './app.js';
 import { AuthService, parseCookieSecure, parseSessionTtlSeconds } from './auth.js';
 import { InMemoryAuthStore, PostgresAuthStore } from './authStore.js';
+import {
+  ConnectorService,
+  createConnectorCredentialChecker,
+  parseConnectorEnvironment,
+} from './connector.js';
+import { InMemoryConnectorStore, PostgresConnectorStore } from './connectorStore.js';
 import { createCapacityRuntime } from './capacity.js';
 import { parseAllowedOrigins } from './cors.js';
 import { PostgresMachineStore } from './machines.js';
@@ -73,6 +79,17 @@ const authService = new AuthService({
   cookieSecure: parseCookieSecure(process.env),
 });
 
+const connectorSettings = parseConnectorEnvironment(process.env);
+const connector = connectorSettings
+  ? new ConnectorService(
+      {
+        ...connectorSettings,
+        store: machinePool ? new PostgresConnectorStore(machinePool) : new InMemoryConnectorStore(),
+      },
+      createConnectorCredentialChecker(authService),
+    )
+  : undefined;
+
 const serverDir = path.dirname(fileURLToPath(import.meta.url));
 const webDistDir = resolveWebDistDir({
   envValue: process.env.WEB_DIST_DIR,
@@ -120,6 +137,7 @@ const app = buildApp(config, {
   refreshCoordinator: webhookCoordinator,
   authService,
   webDistDir,
+  connector,
 });
 
 app.addHook('onClose', async () => {
@@ -155,6 +173,9 @@ try {
 
   await projects.start();
   await app.listen({ host, port });
+  if (connector) {
+    logger.info('connector.enabled', { metadata: { mcpUrl: connector.resourceUrl } });
+  }
   await capacity.start();
   await webhookRetention.start();
   await runRetention.start();

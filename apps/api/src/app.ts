@@ -43,6 +43,7 @@ import {
   type AuthenticatedSession,
 } from './auth.js';
 import { type AuthStore } from './authStore.js';
+import { registerConnectorRoutes, type ConnectorService } from './connector.js';
 import { DEFAULT_WEB_ORIGINS } from './cors.js';
 import {
   createAgentWebSocketServer,
@@ -99,6 +100,8 @@ export interface BuildAppOptions {
   readonly sessionTtlSeconds?: number;
   readonly cookieSecure?: boolean;
   readonly webDistDir?: string;
+  /** Claude custom connector (OAuth + MCP). Off when undefined. */
+  readonly connector?: ConnectorService;
 }
 
 export function buildApp(
@@ -436,10 +439,26 @@ export function buildApp(
       };
     }
 
+    // A new password also cuts off the Claude connector; reconnect it from Claude afterwards.
+    await options.connector?.revokeAll();
+
     return {
       ok: true,
       revokedSessions: result.revokedSessions,
     };
+  });
+
+  app.get('/api/connector/grants', async () => {
+    const connector = options.connector;
+    return {
+      enabled: connector !== undefined,
+      resourceUrl: connector?.resourceUrl ?? null,
+      grants: connector ? await connector.listGrants() : [],
+    };
+  });
+
+  app.post('/api/connector/revoke-all', async () => {
+    return { ok: true, revokedTokens: (await options.connector?.revokeAll()) ?? 0 };
   });
 
   app.get('/api/machines', async (_request, reply) => {
@@ -574,7 +593,7 @@ export function buildApp(
     },
   );
 
-  app.get('/api/capacity', async (_request, reply) => {
+  const loadCurrentCapacity = async () => {
     const service = options.capacityService;
     if (!service) {
       return capacityCurrentResponseSchema.parse({
@@ -582,20 +601,23 @@ export function buildApp(
         providers: [],
       });
     }
+    const snapshots = await service.latest();
+    const snapshotByProvider = new Map(
+      snapshots.map((snapshot) => [snapshot.provider, markSnapshotFreshness(snapshot)]),
+    );
+    return capacityCurrentResponseSchema.parse({
+      generatedAt: new Date().toISOString(),
+      providers: service.listProviderIds().map((providerId) => ({
+        providerId,
+        snapshot: snapshotByProvider.get(providerId) ?? null,
+        health: publicHealth(service.getHealth(providerId)),
+      })),
+    });
+  };
 
+  app.get('/api/capacity', async (_request, reply) => {
     try {
-      const snapshots = await service.latest();
-      const snapshotByProvider = new Map(
-        snapshots.map((snapshot) => [snapshot.provider, markSnapshotFreshness(snapshot)]),
-      );
-      return capacityCurrentResponseSchema.parse({
-        generatedAt: new Date().toISOString(),
-        providers: service.listProviderIds().map((providerId) => ({
-          providerId,
-          snapshot: snapshotByProvider.get(providerId) ?? null,
-          health: publicHealth(service.getHealth(providerId)),
-        })),
-      });
+      return await loadCurrentCapacity();
     } catch {
       reply.code(503);
       return { error: { code: 'capacity_unavailable', message: 'Capacity data is unavailable' } };
@@ -651,6 +673,21 @@ export function buildApp(
     registerProjectRoutes(routes, options.projectService, ticketStore);
     registerTicketRoutes(routes, ticketStore);
   });
+
+  if (options.connector) {
+    registerConnectorRoutes(app, {
+      service: options.connector,
+      toolContext: {
+        projectService: options.projectService,
+        ticketStore: resolvedTicketStore,
+        listMachines: async () => machinesResponseSchema.parse(await machineHub.list()),
+        listRuns: async (filter) => runsResponseSchema.parse(await machineHub.listRuns(filter)),
+        loadCapacity: loadCurrentCapacity,
+        logError: (error, toolName) =>
+          app.log.error({ err: error, toolName }, 'Connector tool call failed'),
+      },
+    });
+  }
 
   app.register(
     async (routes) => {
