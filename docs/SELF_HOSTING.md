@@ -96,6 +96,14 @@ is required.
 
 ---
 
+> **Optional: Claude connector.** To let Claude manage projects and tickets, a
+> few connector paths must be published with Tailscale Funnel on a separate
+> port while the dashboard stays private. Follow
+> [CLAUDE_CONNECTOR.md](CLAUDE_CONNECTOR.md); the connector stays off until
+> `SONORAN_CONNECTOR_PUBLIC_URL` is set.
+
+---
+
 ## 5. Start the stack
 
 ```bash

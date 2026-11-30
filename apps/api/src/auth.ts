@@ -556,6 +556,16 @@ export type LoginResult =
       readonly code: 'rate_limited' | 'auth_unconfigured' | 'invalid_credentials';
     };
 
+export type VerifyCredentialsResult =
+  | {
+      readonly ok: true;
+      readonly account: OwnerAccountRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly code: 'rate_limited' | 'auth_unconfigured' | 'invalid_credentials';
+    };
+
 export type ChangePasswordResult =
   | {
       readonly ok: true;
@@ -661,6 +671,27 @@ export class AuthService {
     readonly ip: string;
     readonly userAgent?: string | null;
   }): Promise<LoginResult> {
+    const verified = await this.verifyCredentials(input);
+    if (!verified.ok) {
+      return verified;
+    }
+    const { session, token } = await this.createSessionForAccount(
+      verified.account.id,
+      input.userAgent ?? null,
+    );
+    return { ok: true, account: verified.account, session, token };
+  }
+
+  /**
+   * Check owner credentials under this service's rate limits without creating a session.
+   * The Claude connector's consent page uses a separate AuthService instance so failed
+   * attempts on its public form cannot lock the owner out of the dashboard login.
+   */
+  async verifyCredentials(input: {
+    readonly username: string;
+    readonly password: string;
+    readonly ip: string;
+  }): Promise<VerifyCredentialsResult> {
     const now = this.getNow();
     const nowMs = now.getTime();
     const rateKey = normalizeRateLimitKey(input.ip || 'unknown');
@@ -696,11 +727,7 @@ export class AuthService {
 
     this.rateLimiter.clear(rateKey);
     this.accountRateLimiter.release(ACCOUNT_WIDE_LOGIN_RATE_KEY, nowMs);
-    const { session, token } = await this.createSessionForAccount(
-      account.id,
-      input.userAgent ?? null,
-    );
-    return { ok: true, account, session, token };
+    return { ok: true, account };
   }
 
   async authenticateCookie(cookieHeader: string | undefined): Promise<AuthenticatedSession | null> {

@@ -58,6 +58,8 @@ Preferred setup:
 
 Private networking is not a substitute for authentication; Agent and Hub must still mutually authenticate their logical identities.
 
+The optional Claude connector is the one deliberate public surface. It publishes only `/mcp`, `/oauth/*` and `/.well-known/oauth-*` (via Tailscale Funnel on a separate port), requires OAuth 2.1 with PKCE, accepts only allowlisted redirect URIs, cannot delete data or reach machine actions, and can be revoked in one call. See [CLAUDE_CONNECTOR.md](CLAUDE_CONNECTOR.md).
+
 ## 4. Authentication
 
 ### User

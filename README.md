@@ -82,6 +82,7 @@ This is a target structure, not a requirement to scaffold every package on day o
 - [AI capacity dashboard](docs/AI_CAPACITY.md)
 - [Sonoran Agent and remote execution](docs/REMOTE_AGENT.md)
 - [Security model](docs/SECURITY.md)
+- [Claude custom connector](docs/CLAUDE_CONNECTOR.md)
 - [Initial backlog](docs/BACKLOG.md)
 
 ## Developer setup
